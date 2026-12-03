@@ -1,11 +1,14 @@
 # ConvAE: the two models we use
 
-Everything else we tried on the ConvAE (fixed thresholds, robust z-scores, regularization,
-per-stage models, hybrid scores, persistence, other sensor aggregations, rolling IQR, separate
-alarm levels, the backwash gate, seed ensembles, EMA, robust level estimators) has been moved out
-of the repo into `ConvAE_tested_notused/` next to the repo folder, with its reports. Why each one
-was dropped is written up in the ConvAE document (Parts 3-6). The old experiment branches are
-kept unchanged as history.
+Everything else we tried on the ConvAE (robust z-scores, regularization, per-stage models, hybrid
+scores, persistence, other sensor aggregations, rolling IQR, separate alarm levels, the backwash
+gate, seed ensembles, EMA, robust level estimators) has been moved out of the repo into
+`ConvAE_tested_notused/` next to the repo folder, with its reports. Why each one was dropped is
+written up in the ConvAE document (Parts 3-7). The old experiment branches are kept as history.
+
+`experiments/conv_ae_centralized.py` stays: it is the plain ConvAE baseline (one shared score,
+fixed threshold) with experiment tracking, and the LSTM experiment reuses its result helpers.
+It is a baseline, not one of the two models below.
 
 ## The models
 

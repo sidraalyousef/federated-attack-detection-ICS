@@ -91,6 +91,36 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
+## Running an experiment
+
+Every centralized and federated run is tracked by `src/tracking.py`:
+
+```bash
+python -m experiments.conv_ae_centralized --epochs 20
+python -m experiments.lstm_ae_centralized --drop-drifting
+python -m src.federated.fedavg --split time --clients 5 --rounds 5 --seed 0
+```
+
+Each run gets a new folder `experiments/<experiment>/outputs/<run_id>/` (gitignored), with
+`run_id` = `YYYYMMDD-HHMMSS_<name>_seed<seed>_<4 hex>`. It holds `config.json` (settings, seed,
+command, git commit/branch, package versions), `metrics.csv` (`step, name, value`), `results.json`,
+`run.log`, TensorBoard files in `tb/`, and the model weights, scores and tables. A completed run
+also writes a small summary to `experiments/registry/<run_id>.json`. Add `--no-register` for quick
+checks that should not leave a registry file.
+
+```bash
+tensorboard --logdir experiments              # curves of every run (train/loss, val/loss, fed/val_loss, ...)
+python -m experiments.summarize               # one table of all registered runs -> experiments/summary.csv
+python -m experiments.backfill_tensorboard <old output folder>   # curves for a pre-tracking run
+```
+
+**What to commit:** only the registry file (`experiments/registry/<run_id>.json`). Never commit
+data, per-second scores, model weights or TensorBoard files (they are gitignored).
+
+**Reproducibility:** a run records the commit it ran on and whether the working tree had
+uncommitted changes (`uncommitted_changes` / the `uncommitted` column of the summary). A run with
+uncommitted changes cannot be reproduced from its commit; commit first for runs you want to report.
+
 ## Status
 
 Design phase — see [`docs/progress.md`](docs/progress.md) for current status and deadlines.
