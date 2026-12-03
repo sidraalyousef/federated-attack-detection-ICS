@@ -23,6 +23,8 @@ env/
 # Experiment artifacts
 experiments/*/outputs/
 experiments/*/checkpoints/
+experiments/**/tb/
+experiments/summary.csv
 *.pt
 *.pth
 *.ckpt

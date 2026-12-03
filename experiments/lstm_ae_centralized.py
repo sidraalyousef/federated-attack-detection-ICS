@@ -14,18 +14,22 @@ baselines can be compared row for row:
 
 Run from the repo root:
 
-    python -m experiments.lstm_ae_centralized                 # defaults
-    python -m experiments.lstm_ae_centralized --epochs 2      # quick check
-    python -m experiments.lstm_ae_centralized --drop-drifting --out <dir>
+    python -m experiments.lstm_ae_centralized                              # defaults
+    python -m experiments.lstm_ae_centralized --epochs 2 --no-register     # quick check
+    python -m experiments.lstm_ae_centralized --drop-drifting
 
-Outputs go to ``experiments/lstm_ae_centralized/outputs/`` (gitignored):
-model weights, training history, per-second scores (so the tables can be
-rebuilt without retraining), per-client tables and the comparison table.
+Every run gets its own folder ``experiments/lstm_ae_centralized/outputs/<run_id>/``
+(gitignored; ``--out`` sets the base folder) with config.json, metrics.csv,
+results.json, run.log, TensorBoard files (``tb/``), model weights, training
+history, per-second scores (so the tables can be rebuilt without retraining),
+per-client tables and the comparison table. The run name says which sensors
+were used (``LSTMAE centralized`` / ``LSTMAE centralized drop-drifting``). A
+small summary goes to ``experiments/registry/<run_id>.json`` (commit it;
+``--no-register`` skips it).
 """
 from __future__ import annotations
 
 import argparse
-import json
 import time
 from pathlib import Path
 
@@ -49,7 +53,9 @@ from src.eval import (
     window_scores_to_points,
 )
 from src.eval.federated import client_summary, client_table, compare_settings, pooled_evaluate
+from experiments.conv_ae_centralized import final_results, oracle_raw_f1
 from src.models import LSTMAE, score_windows, train_ae
+from src.tracking import scalars, start_run
 
 OUT_DIR = Path("experiments/lstm_ae_centralized/outputs")
 # Analyser sensors that drift in the attack file (see PREPROCESSING.md).
@@ -73,43 +79,71 @@ def parse_args():
                    help=f"also drop the drifting analysers {', '.join(DRIFTING)}")
     p.add_argument("--exclude", nargs="*", default=[],
                    help="extra sensors to drop (on top of P201/P403)")
-    p.add_argument("--out", type=Path, default=OUT_DIR)
+    p.add_argument("--out", type=Path, default=OUT_DIR,
+                   help="base folder; each run gets its own subfolder")
+    p.add_argument("--no-register", action="store_true",
+                   help="do not write a registry file (quick checks)")
     return p.parse_args()
+
+
+def run_name(drop_drifting: bool, extra_exclude=()) -> str:
+    """Run name; tells the default and ``--drop-drifting`` runs apart."""
+    name = "LSTMAE centralized"
+    if drop_drifting:
+        name += " drop-drifting"
+    if extra_exclude:
+        name += " exclude " + " ".join(extra_exclude)
+    return name
 
 
 def main():
     args = parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    exclude = tuple(dict.fromkeys(
+        [*EXCLUDE, *(DRIFTING if args.drop_drifting else ()), *args.exclude]))
+    name = run_name(args.drop_drifting, args.exclude)
+    config = {"name": name, "model": "LSTMAE", "split": "time", "n_clients": args.n_clients,
+              "epochs": args.epochs, "batch_size": args.batch_size, "lr": args.lr,
+              "hidden": args.hidden, "latent": args.latent, "layers": args.layers,
+              "q": args.q, "seed": args.seed, "device": args.device,
+              "drop_drifting": args.drop_drifting, "exclude": list(args.exclude),
+              "excluded_sensors": list(exclude), "raw_dir": args.raw_dir}
+    with start_run("lstm_ae_centralized", name, config, args.seed, base_dir=args.out,
+                   register=not args.no_register) as run:
+        _main(args, exclude, name, run)
+
+
+def _main(args, exclude, name, run):
+    out = run.dir
+    say = run.logger.info
     t0 = time.perf_counter()
 
     # 1. Data
-    print("Loading and preprocessing SWaT ...", flush=True)
-    exclude = tuple(dict.fromkeys(
-        [*EXCLUDE, *(DRIFTING if args.drop_drifting else ()), *args.exclude]))
+    say("Loading and preprocessing SWaT ...")
     d = prepare_swat(args.raw_dir, exclude=exclude)
-    print(f"{len(d['features'])} sensors kept; excluded: {', '.join(d['excluded'])}")
+    say(f"{len(d['features'])} sensors kept; excluded: {', '.join(d['excluded'])}")
     clients = split_clients(d, n_clients=args.n_clients)
-    print(summary(clients), "\n", flush=True)
+    say(f"{summary(clients)}\n")
 
     train_w = make_windows(d["train"])                      # stride 10
     val_w = make_windows(d["val"], stride=EVAL_STRIDE)      # stride 1
-    print(f"train windows {train_w.shape}, val windows {val_w.shape}", flush=True)
+    say(f"train windows {train_w.shape}, val windows {val_w.shape}")
 
     # 2. Train
     torch.manual_seed(args.seed)
     model = LSTMAE(n_features=d["train"].shape[1], window=WINDOW, hidden=args.hidden,
                    latent=args.latent, num_layers=args.layers)
-    print(f"LSTMAE: {sum(p.numel() for p in model.parameters()):,} parameters", flush=True)
+    n_params = sum(p.numel() for p in model.parameters())
+    say(f"LSTMAE: {n_params:,} parameters")
     history = train_ae(model, train_w, epochs=args.epochs, batch_size=args.batch_size,
                        lr=args.lr, val_windows=val_w[::10], device=args.device,
-                       seed=args.seed)
-    torch.save(model.state_dict(), args.out / "lstm_ae.pt")
+                       seed=args.seed, verbose=False, on_epoch=run.epoch_logger())
+    torch.save(model.state_dict(), out / "lstm_ae.pt")
 
     # 3. Threshold from normal validation data (no test labels)
     val_pts = window_scores_to_points(score_windows(model, val_w, device=args.device),
                                       len(d["val"]), WINDOW)
     thr = threshold_from_normal(val_pts, method="percentile", q=args.q)
-    print(f"\nthreshold (q={args.q}) = {thr:.6g}", flush=True)
+    say(f"\nthreshold (q={args.q}) = {thr:.6g}")
 
     # 4. Score each client's attack windows
     test_ws = [score_windows(model, client_windows(c)["attack"], device=args.device)
@@ -124,7 +158,6 @@ def main():
     res_rnd = evaluate_groups(rnd, labels, groups, thr_rnd)
 
     # Tables
-    name = "LSTMAE centralized"
     table = client_table(res_model)
     comparison = compare_settings({name: res_model, "random": res_rnd})
     pooled = {name: pooled_evaluate(scores, labels, groups, thr),
@@ -132,25 +165,32 @@ def main():
 
     with pd.option_context("display.width", 160, "display.max_columns", 30,
                            "display.float_format", "{:.3f}".format):
-        print("\nPer client (LSTMAE centralized):\n", table)
-        print("\nAcross clients:\n", client_summary(table))
-        print("\nMean over clients with attacks:\n", comparison)
-    print("\nPooled (all clients as one test set):")
+        say(f"\nPer client ({name}):\n{table}")
+        say(f"\nAcross clients:\n{client_summary(table)}")
+        say(f"\nMean over clients with attacks:\n{comparison}")
+    say("\nPooled (all clients as one test set):")
     for n, r in pooled.items():
-        print(summary_row(r, n))
+        say(summary_row(r, n))
+    oracle = oracle_raw_f1(scores, labels)
+    say(f"oracle raw F1 (threshold picked on test labels, upper bound): {oracle:.3f}")
 
-    # Save
-    np.savez_compressed(args.out / "scores.npz", val_points=val_pts, test_points=scores,
+    # Save (config.json, written by the tracker, holds the inputs)
+    np.savez_compressed(out / "scores.npz", val_points=val_pts, test_points=scores,
                         labels=labels, groups=groups, random_points=rnd)
-    table.to_csv(args.out / "per_client.csv")
-    client_table(res_rnd).to_csv(args.out / "per_client_random.csv")
-    comparison.to_csv(args.out / "comparison.csv")
-    pd.DataFrame(history).to_csv(args.out / "history.csv", index=False)
-    config = {**vars(args), "out": str(args.out), "excluded": d["excluded"],
-              "threshold": thr,
-              "threshold_random": thr_rnd, "minutes": round((time.perf_counter() - t0) / 60, 1)}
-    (args.out / "config.json").write_text(json.dumps(config, indent=2))
-    print(f"\nSaved to {args.out}  ({config['minutes']} min)")
+    table.to_csv(out / "per_client.csv")
+    client_table(res_rnd).to_csv(out / "per_client_random.csv")
+    comparison.to_csv(out / "comparison.csv")
+    pd.DataFrame(history).to_csv(out / "history.csv", index=False)
+    run.log_metrics(0, scalars(pooled[name], "test/"))
+    minutes = round((time.perf_counter() - t0) / 60, 1)
+    say(f"\nSaved to {out}  ({minutes} min)")
+    results = final_results(pooled=pooled[name], pooled_random=pooled["random"],
+                            per_client=table, threshold=thr, threshold_random=thr_rnd,
+                            oracle=oracle, features=d["features"], n_parameters=n_params,
+                            history=history)
+    results["excluded_sensors"] = list(d["excluded"])
+    results["minutes"] = minutes
+    run.finish(results)
 
 
 if __name__ == "__main__":

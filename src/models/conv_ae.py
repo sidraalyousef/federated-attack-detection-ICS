@@ -120,7 +120,8 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
              batch_size: int = 256, lr: float = 1e-3,
              val_windows: np.ndarray | None = None, device=None, seed: int = 0,
              verbose: bool = True, weight_decay: float = 0.0, noise_std: float = 0.0,
-             mask_prob: float = 0.0, sensor_mask_prob: float = 0.0) -> list[dict]:
+             mask_prob: float = 0.0, sensor_mask_prob: float = 0.0,
+             on_epoch=None) -> list[dict]:
     """Train ``model`` to reconstruct ``train_windows`` (normal data only).
 
     Returns one dict per epoch: ``epoch``, ``train_loss`` and, if
@@ -133,6 +134,10 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
     autoencoder: the input is corrupted with :func:`corrupt`, the loss
     compares the reconstruction with the *clean* window. The reported
     ``train_loss`` is then the denoising loss.
+
+    ``on_epoch`` (optional) is called with each epoch's row right after it is
+    added to the history, e.g. ``run.epoch_logger()`` from ``src.tracking``.
+    It does not change training.
     """
     device = _device(device)
     torch.manual_seed(seed)
@@ -165,6 +170,8 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
             row["val_loss"] = float(score_windows(model, val_windows, device=device).mean())
         row["seconds"] = round(time.perf_counter() - t0, 1)
         history.append(row)
+        if on_epoch is not None:
+            on_epoch(row)
         if verbose:
             val = f"  val {row['val_loss']:.6f}" if "val_loss" in row else ""
             print(f"epoch {epoch:3d}  train {row['train_loss']:.6f}{val}  ({row['seconds']} s)",
