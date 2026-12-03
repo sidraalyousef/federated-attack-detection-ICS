@@ -1,0 +1,217 @@
+"""diffc_psb + SWA trained with FedAvg on the by-time (horizontal) client split.
+
+Same model and alarm rule as ``diffc`` in ``experiments.conv_ae_winners``, with:
+
+* **Training:** FedAvg over the time clients. Each round every client trains the
+  global ``ConvAE(55)`` on its own normal windows; the server averages the
+  weights, weighted by the number of windows.
+* **SWA:** applied on the server, to the global weights of the later rounds
+  (default: the second half). ``train_ae(weight_avg="swa")`` with one local
+  epoch would average a single snapshot, i.e. do nothing.
+* **Alarm rule and online fine-tuning:** per client. Each client starts from the
+  global model, fits its bars and threshold on its own validation data and
+  streams its own attack data. Nothing is shared during streaming.
+
+Simulation shortcuts: the min-max scaler and the difference scale are fitted on
+the joined training data (what clients would get by sharing only their min/max),
+and differences are computed before the split.
+
+The centralized ``diffc`` numbers stream one model through C1-C5 in order, so
+they are not a like-for-like comparison with per-client streaming.
+
+Run from the repo root:
+
+    python -m experiments.conv_ae_diffc_fedavg --rounds 2 --no-register   # quick check
+    python -m experiments.conv_ae_diffc_fedavg --seed 0                   # full run
+
+Watch it live (second terminal):
+
+    tensorboard --logdir experiments/conv_ae_diffc_fedavg --reload_interval 5
+
+Live curves: ``fed/train_loss/<client>`` and ``fed/val_loss[/<client>]`` per
+round; ``stream/<client>/alarm_rate`` and ``.../finetune_windows`` per 6 h block;
+``test/<client>/...`` as each client finishes.
+"""
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+from flwr.server.strategy.aggregate import aggregate
+
+from experiments.conv_ae_winners import SPLITS, data_for, metrics
+from src.data_loaders.clients import points_from_clients, split_clients
+from src.data_loaders.preprocessing import (
+    EVAL_STRIDE,
+    TRAIN_STRIDE,
+    WINDOW,
+    make_windows,
+    prepare_swat,
+)
+from src.eval import evaluate
+from src.eval.adaptive import ratio_to_threshold
+from src.eval.federated import pooled_evaluate
+from src.federated.fedavg import client_seed
+from src.models import (
+    ConvAE,
+    get_parameters,
+    score_windows,
+    sensor_errors,
+    set_parameters,
+    train_ae,
+)
+from src.models.online import stream_scores
+from src.tracking import scalars, start_run
+
+EXPERIMENT = "conv_ae_diffc_fedavg"
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--raw-dir", default="data/raw/swat")
+    p.add_argument("--clients", type=int, default=5, choices=(3, 5))
+    p.add_argument("--rounds", type=int, default=20)
+    p.add_argument("--local-epochs", type=int, default=1)
+    p.add_argument("--swa-start", type=int, default=None,
+                   help="first round whose global weights are averaged (default rounds//2+1)")
+    p.add_argument("--no-finetune", action="store_true", help="no online fine-tuning")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
+    p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
+    a = p.parse_args()
+    if a.rounds < 1 or a.local_epochs < 1:
+        p.error("--rounds and --local-epochs must be at least 1")
+    if a.swa_start is None:
+        a.swa_start = a.rounds // 2 + 1
+    if not 1 <= a.swa_start <= a.rounds:
+        p.error("--swa-start must be between 1 and --rounds")
+    return a
+
+
+def train_federated(clients, args, run):
+    """FedAvg + server-side SWA. Returns the averaged global model."""
+    torch.manual_seed(args.seed)
+    n_features = clients[0]["train"].shape[1]
+    model = ConvAE(n_features=n_features, window=WINDOW)
+    train_w = [make_windows(c["train"], WINDOW, TRAIN_STRIDE) for c in clients]
+    val_w = [make_windows(c["val"], WINDOW, EVAL_STRIDE) for c in clients]
+    global_params = get_parameters(model)
+    swa_sum, swa_n = None, 0
+
+    def val_losses(params):
+        set_parameters(model, params)
+        losses = [float(score_windows(model, w[::10], device=args.device).mean()) for w in val_w]
+        mean = float(np.average(losses, weights=[len(w) for w in val_w]))
+        return mean, {c["name"]: l for c, l in zip(clients, losses)}
+
+    for rnd in range(1, args.rounds + 1):
+        results = []
+        for c, w in zip(clients, train_w):
+            set_parameters(model, global_params)
+            history = train_ae(model, w, epochs=args.local_epochs,
+                               seed=client_seed(args.seed, rnd), device=args.device,
+                               verbose=False)
+            results.append((get_parameters(model), len(w)))
+            loss = history[-1]["train_loss"]
+            run.log_metrics(rnd, {f"fed/train_loss/{c['name']}": loss})
+            run.logger.info(f"round {rnd}/{args.rounds}  {c['name']}  train {loss:.6f}")
+        global_params = aggregate(results)
+        mean, per_client = val_losses(global_params)
+        run.log_metrics(rnd, {"fed/val_loss": mean,
+                              **{f"fed/val_loss/{k}": v for k, v in per_client.items()}})
+        run.logger.info(f"round {rnd}/{args.rounds}  global val {mean:.6f}")
+        if rnd >= args.swa_start:
+            if swa_sum is None:
+                swa_sum = [p.astype(np.float64) for p in global_params]
+            else:
+                swa_sum = [s + p for s, p in zip(swa_sum, global_params)]
+            swa_n += 1
+
+    final = [(s / swa_n).astype(np.float32) for s in swa_sum]
+    mean, per_client = val_losses(final)
+    run.logger.info(f"SWA of rounds {args.swa_start}-{args.rounds}: val {mean:.6f}")
+    set_parameters(model, final)
+    torch.save(model.state_dict(), run.dir / "global_swa.pt")
+    return model, {"swa_val_loss": mean, "swa_client_val_loss": per_client}
+
+
+def stream_client(global_state, client, args, run):
+    """One client's alarm rule + online fine-tuning. Returns score / threshold per window."""
+    name = client["name"]
+    n_features = client["train"].shape[1]
+    model = ConvAE(n_features=n_features, window=WINDOW)
+    model.load_state_dict(global_state)
+    val_err = np.full((len(client["val"]), n_features), np.nan)
+    val_err[WINDOW - 1:] = sensor_errors(
+        model, make_windows(client["val"], WINDOW, EVAL_STRIDE), device=args.device)
+    block = 0
+
+    def on_update(row):
+        nonlocal block
+        block += 1
+        run.log_metrics(block, {f"stream/{name}/alarm_rate": row["alarm_rate"],
+                                f"stream/{name}/finetune_windows": row.get("n_finetune")})
+        run.logger.info(f"{name}  block {block}  seconds {row['start']}-{row['end']}  "
+                        f"alarms {row['alarm_rate']:.1%}"
+                        + ("  fine-tuned" if row.get("updated") else ""))
+
+    out = stream_scores(model, [client["attack"]], val_err,
+                        train_windows=make_windows(client["train"], WINDOW, TRAIN_STRIDE),
+                        finetune=not args.no_finetune, seed=args.seed, device=args.device,
+                        verbose=False, on_update=on_update)
+    torch.save(model.state_dict(), run.dir / f"{name}_after_stream.pt")
+    return ratio_to_threshold(out["scores"][0], out["thresholds"][0])
+
+
+def main():
+    args = parse_args()
+    print("Loading and preprocessing SWaT ...", flush=True)
+    d = data_for("diffc", prepare_swat(args.raw_dir))
+    clients = split_clients(d, n_clients=args.clients)
+    name = f"FedAvg diffc_psb SWA time-{args.clients}"
+    config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
+              "n_sensors": int(d["train"].shape[1]), "rounds": args.rounds,
+              "local_epochs": args.local_epochs, "swa_start": args.swa_start,
+              "swa": "server, over global weights", "finetune": not args.no_finetune,
+              "alarm_rule": "psb, fitted per client", "strategy": "FedAvg",
+              "seed": args.seed, "device": args.device, "data": args.raw_dir}
+    with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
+                   register=not args.no_register) as run:
+        run.logger.info(f"live view: tensorboard --logdir {run.dir / 'tb'} --reload_interval 5")
+        model, results = train_federated(clients, args, run)
+
+        ratios, per_client = [], {}
+        for c in clients:
+            r = stream_client(model.state_dict(), c, args, run)
+            ratios.append(r)
+            s, y, g = points_from_clients([r], [c])
+            if y.any():
+                m = metrics(s, y, g, [c["name"]])
+            else:  # no attacks (C4): only false alarms mean anything
+                res = evaluate(s, y, 1.0)
+                m = {"fpr": res["fpr"], "n_false_alarms": res["n_false_alarms"]}
+            per_client[c["name"]] = m
+            run.log_metrics(args.rounds, scalars(m, f"test/{c['name']}/"))
+            run.logger.info(f"{c['name']} done: " + ", ".join(
+                f"{k} {v:.3f}" for k, v in scalars(m).items() if k in ("raw_f1", "fpr", "attacks")))
+
+        scores, labels, groups = points_from_clients(ratios, clients)
+        np.savez_compressed(run.dir / "scores.npz", scores=scores.astype(np.float32),
+                            labels=labels, groups=groups)
+        # C1 / C2-C5 grouping is defined for the 5-client split only.
+        splits = SPLITS if args.clients == 5 else {"whole file": [c["name"] for c in clients]}
+        by_split = {k: metrics(scores, labels, groups, v) for k, v in splits.items()}
+        for k, m in by_split.items():
+            tag = k.split(" ")[0]
+            run.log_metrics(args.rounds, scalars(m, f"test/{tag}/"))
+            run.logger.info(f"{k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
+                            f"attacks {m['attacks']}/{m['n_attacks']}")
+        run.finish({**results, "pooled": pooled_evaluate(scores, labels, groups, 1.0),
+                    "splits": by_split, "per_client": per_client})
+
+
+if __name__ == "__main__":
+    main()

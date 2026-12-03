@@ -46,7 +46,7 @@ def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np
                   update_every: int = 6 * 3_600, finetune_epochs: int = 3,
                   finetune_lr: float = 1e-4, finetune_stride: int = TRAIN_STRIDE,
                   min_update: int = 200, batch_size: int = 256, seed: int = 0,
-                  device=None, verbose: bool = True) -> dict:
+                  device=None, verbose: bool = True, on_update=None) -> dict:
     """Score consecutive 2-D series (e.g. each client's attack data, in time order).
 
     Args:
@@ -61,6 +61,8 @@ def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np
         bar_strength: 0 = one shared bar for all sensors, 1 = fully per-sensor
             bars; 0.25 is what we use.
         q: percentile of the validation score used as the alarm threshold.
+        on_update: optional callback, called with each block's log row as soon
+            as the block is done (for live tracking). Does not change scoring.
 
     Returns ``{"scores", "thresholds"}`` (one array of window scores and one of
     window thresholds per series, aligned with ``make_windows(x, window, 1)``),
@@ -106,6 +108,8 @@ def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np
                 else:
                     row["updated"] = False
             updates.append(row)
+            if on_update is not None:
+                on_update(row)
             if verbose:
                 extra = (f", fine-tuned on {row['n_finetune']} windows"
                          if finetune and row.get("updated") else "")
