@@ -18,11 +18,18 @@ Batches
 is materialised and PyTorch never touches the read-only view.
 
 These helpers take any array of windows, so the same code trains the
-centralized model, a local-only client model, or one FedAvg round on a client.
+centralized model, a local-only client model, or one FedAvg round on a client
+(the LSTM and linear autoencoders use them too).
 
     model = ConvAE(n_features=43, window=60)
     history = train_ae(model, make_windows(d["train"]), epochs=20)
     val_scores = score_windows(model, make_windows(d["val"], stride=1))
+
+The two ConvAE models we use (``experiments/CONV_AE.md``):
+
+* **psb_online**: ``ConvAE(43)``, plain training.
+* **diffc_psb + SWA**: ``ConvAE(55)`` on the 43 sensors plus 12 difference
+  channels, trained with ``train_ae(..., weight_avg="swa")``.
 """
 from __future__ import annotations
 
@@ -43,14 +50,8 @@ class ConvAE(nn.Module):
     """
 
     def __init__(self, n_features: int = 43, window: int = 60,
-                 channels: tuple[int, int] = (64, 32), latent: int = 16,
-                 kernel: int = 5, dropout: float = 0.0):
-        """``dropout`` > 0 adds a Dropout layer after every ReLU (regularization;
-        only active in training mode). With the default 0 the layers and the
-        saved state_dict are exactly as before."""
+                 channels: tuple[int, int] = (64, 32), latent: int = 16, kernel: int = 5):
         super().__init__()
-        if not 0.0 <= dropout < 1.0:
-            raise ValueError("dropout must be in [0, 1)")
         if window % 4:
             raise ValueError(f"window must be divisible by 4, got {window}")
         if kernel % 2 == 0:
@@ -59,18 +60,14 @@ class ConvAE(nn.Module):
         pad = kernel // 2
         self.n_features = n_features
         self.window = window
-        def act():
-            return [nn.ReLU(), nn.Dropout(dropout)] if dropout > 0 else [nn.ReLU()]
-
-        self.dropout = dropout
         self.encoder = nn.Sequential(
-            nn.Conv1d(n_features, c1, kernel, padding=pad), *act(),
-            nn.Conv1d(c1, c2, kernel, stride=2, padding=pad), *act(),     # W/2
-            nn.Conv1d(c2, latent, kernel, stride=2, padding=pad), *act(),  # W/4
+            nn.Conv1d(n_features, c1, kernel, padding=pad), nn.ReLU(),
+            nn.Conv1d(c1, c2, kernel, stride=2, padding=pad), nn.ReLU(),     # W/2
+            nn.Conv1d(c2, latent, kernel, stride=2, padding=pad), nn.ReLU(),  # W/4
         )
         self.decoder = nn.Sequential(
-            nn.ConvTranspose1d(latent, c2, 4, stride=2, padding=1), *act(),  # W/2
-            nn.ConvTranspose1d(c2, c1, 4, stride=2, padding=1), *act(),      # W
+            nn.ConvTranspose1d(latent, c2, 4, stride=2, padding=1), nn.ReLU(),  # W/2
+            nn.ConvTranspose1d(c2, c1, 4, stride=2, padding=1), nn.ReLU(),      # W
             nn.Conv1d(c1, n_features, kernel, padding=pad),
         )
 
@@ -95,54 +92,44 @@ def _batch(windows: np.ndarray, idx, device) -> torch.Tensor:
     return torch.tensor(windows[idx], dtype=torch.float32, device=device)
 
 
-def corrupt(x: torch.Tensor, noise_std: float = 0.0, mask_prob: float = 0.0,
-            sensor_mask_prob: float = 0.0) -> torch.Tensor:
-    """Corrupted copy of a batch ``(B, window, sensors)`` for denoising training.
-
-    noise_std:        add Gaussian noise with this standard deviation.
-    mask_prob:        set each single value to 0 with this probability.
-    sensor_mask_prob: set a sensor's whole window to 0 with this probability
-                      (so the model learns to rebuild a sensor from the others).
-    Uses torch's global random generator (seeded by ``train_ae``).
-    """
-    out = x
-    if noise_std > 0:
-        out = out + noise_std * torch.randn_like(out)
-    if mask_prob > 0:
-        out = out * (torch.rand_like(out) >= mask_prob)
-    if sensor_mask_prob > 0:
-        keep = torch.rand(x.shape[0], 1, x.shape[2], device=x.device) >= sensor_mask_prob
-        out = out * keep
-    return out
-
-
 def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
              batch_size: int = 256, lr: float = 1e-3,
              val_windows: np.ndarray | None = None, device=None, seed: int = 0,
-             verbose: bool = True, weight_decay: float = 0.0, noise_std: float = 0.0,
-             mask_prob: float = 0.0, sensor_mask_prob: float = 0.0) -> list[dict]:
+             verbose: bool = True, weight_avg: str | None = None,
+             swa_start: int | None = None) -> list[dict]:
     """Train ``model`` to reconstruct ``train_windows`` (normal data only).
 
     Returns one dict per epoch: ``epoch``, ``train_loss`` and, if
     ``val_windows`` is given, ``val_loss`` (mean window MSE; for monitoring
-    only, nothing is selected on it). Shuffling uses ``seed``.
+    only, nothing is selected on it). Shuffling uses ``seed``. Adam, MSE loss.
 
-    Regularization (all off by default):
-    ``weight_decay`` > 0 switches the optimizer to AdamW with that decay.
-    ``noise_std`` / ``mask_prob`` / ``sensor_mask_prob`` make it a denoising
-    autoencoder: the input is corrupted with :func:`corrupt`, the loss
-    compares the reconstruction with the *clean* window. The reported
-    ``train_loss`` is then the denoising loss.
+    ``weight_avg="swa"`` (off by default): stochastic weight averaging. The
+    weights saved at the end of each epoch from epoch ``swa_start`` on
+    (default: the second half, ``epochs // 2 + 1``) are averaged, with the same
+    learning rate, and the model gets the average at the end
+    (``torch.optim.swa_utils.AveragedModel``). The optimisation path is exactly
+    the default one (same batches, same steps). It makes the result much less
+    dependent on the seed (used by diffc_psb). Models with BatchNorm are refused
+    (their statistics would need a separate update pass). Per-epoch
+    ``val_loss`` is of the running (not averaged) weights.
     """
     device = _device(device)
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
     model.to(device)
-    if weight_decay > 0:
-        opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    else:
-        opt = torch.optim.Adam(model.parameters(), lr=lr)
-    denoise = noise_std > 0 or mask_prob > 0 or sensor_mask_prob > 0
+    averaged = None
+    if weight_avg is not None:
+        from torch.optim.swa_utils import AveragedModel
+
+        if weight_avg != "swa":
+            raise ValueError("weight_avg must be None or 'swa'")
+        if any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in model.modules()):
+            raise ValueError("weight averaging here does not update BatchNorm statistics")
+        swa_start = epochs // 2 + 1 if swa_start is None else int(swa_start)
+        if not 1 <= swa_start <= epochs:
+            raise ValueError(f"swa_start must be in [1, {epochs}]")
+        averaged = AveragedModel(model)
+    opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
     n = len(train_windows)
     history = []
@@ -154,12 +141,13 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
         for start in range(0, n, batch_size):
             idx = np.sort(order[start:start + batch_size])  # sorted: faster gather
             x = _batch(train_windows, idx, device)
-            x_in = corrupt(x, noise_std, mask_prob, sensor_mask_prob) if denoise else x
             opt.zero_grad()
-            loss = loss_fn(model(x_in), x)
+            loss = loss_fn(model(x), x)
             loss.backward()
             opt.step()
             total += loss.item() * len(idx)
+        if averaged is not None and epoch >= swa_start:
+            averaged.update_parameters(model)
         row = {"epoch": epoch, "train_loss": total / n}
         if val_windows is not None:
             row["val_loss"] = float(score_windows(model, val_windows, device=device).mean())
@@ -169,6 +157,8 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
             val = f"  val {row['val_loss']:.6f}" if "val_loss" in row else ""
             print(f"epoch {epoch:3d}  train {row['train_loss']:.6f}{val}  ({row['seconds']} s)",
                   flush=True)
+    if averaged is not None:
+        model.load_state_dict(averaged.module.state_dict())
     return history
 
 
@@ -178,8 +168,7 @@ def sensor_errors(model: nn.Module, windows: np.ndarray, batch_size: int = 2048,
     """Squared reconstruction error of each sensor, averaged over the window.
 
     Shape ``(len(windows), n_features)``. Its mean over sensors equals
-    :func:`score_windows`. Use it for per-sensor scoring
-    (``src.eval.adaptive``) or to see which sensors drive an alarm.
+    :func:`score_windows`. Used for per-sensor scoring (``src.eval.adaptive``).
     """
     device = _device(device)
     model.to(device).eval()
