@@ -64,6 +64,7 @@ related-work framing this project builds on.
 │   ├── __init__.py       
 │   └── test_metrics.py  
 ├── experiments/                      # run configs, scripts, results tracking
+│   └── CONV_AE.md                    # the two ConvAE models we use, and how to run them
 ├── docs/                             # proposal, literature review, progress reports
 ├── requirements.txt
 └── README.md

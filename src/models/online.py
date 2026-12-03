@@ -1,33 +1,23 @@
-"""Stream the test data in time order with a dynamic threshold, optionally
-fine-tuning the model on recent data it judged normal.
+"""Stream the test data in time order with the psb alarm rule and online fine-tuning.
 
-This is the label-free version of DAICS's idea (Abdelaty et al. 2021: update
-the weights when behaviour changes). DAICS fine-tunes on alarms a technician
-confirms as false. Here nobody confirms anything: every ``update_every``
-seconds the model is fine-tuned on that block's windows that stayed **below**
-the dynamic threshold ("pseudo-normal"), mixed with an equal number of the
-original training windows (replay, so it doesn't forget normal behaviour).
+Alarm rule ("psb", ``src.eval.adaptive``): each sensor's error divided by its own
+median over the past 24 h and by its own bar (bar strength 0.25); the score is
+the largest ratio, and an alarm fires when it is above the 99th percentile of the
+same score on validation.
 
-No look-ahead: every window is scored by the model *before* it is fine-tuned
-on that window's block, and its threshold only uses earlier scores.
+Online fine-tuning (a label-free version of DAICS, Abdelaty et al. 2021): every
+``update_every`` seconds the model is fine-tuned on that block's windows that
+stayed **below** the threshold ("pseudo-normal"), mixed with an equal number of
+the original training windows (replay, so it doesn't forget normal behaviour).
 
-Two thresholds (``threshold=``):
+No look-ahead: every window is scored by the model *before* it is fine-tuned on
+that window's block, and the rolling medians only use earlier seconds.
 
-* ``"shared"``: one score per window (MSE), alarm when it exceeds
-  ``factor x`` the past median score (``rolling_threshold``).
-* ``"hybrid"``: the larger of the per-sensor score and the shared ratio
-  (window MSE / its own past median), each scaled by its validation 99th
-  percentile; alarm above the validation 99th percentile of that maximum.
-* ``"per_sensor"``: each sensor's error divided by its own past median, the
-  largest ratio is the score, alarm above the 99th percentile of the same
-  score on validation (``per_sensor_dynamic_scores``). Avoids drift in a few
-  sensors masking attacks on the others. ``val_points`` must then be
-  per-sensor errors ``(seconds, sensors)``.
+Known risk (say so in the report): if an attack is slow or long enough to stay
+under the threshold, the model can learn it as normal.
 
-Known risk (say so in the report): if an attack is slow or long enough to
-stay under the dynamic threshold, the model can learn it as normal.
-
-    out = stream_scores(model, [c["attack"] for c in clients], val_points,
+    val_err = sensor errors of the validation windows, per second (seconds x sensors)
+    out = stream_scores(model, [c["attack"] for c in clients], val_err,
                         train_windows=make_windows(d["train"]), finetune=True)
     ratios = [ratio_to_threshold(s, t) for s, t in zip(out["scores"], out["thresholds"])]
     scores, labels, groups = points_from_clients(ratios, clients)
@@ -41,104 +31,68 @@ import numpy as np
 from torch import nn
 
 from src.data_loaders.preprocessing import TRAIN_STRIDE, WINDOW, make_windows
-from src.eval.adaptive import (
-    DAY_S,
-    factor_from_normal,
-    fit_sensor_bars,
-    per_sensor_dynamic_scores,
-    rolling_threshold,
-    shared_dynamic_scores,
-)
+from src.eval.adaptive import DAY_S, fit_sensor_bars, per_sensor_dynamic_scores
 from src.eval.metrics import threshold_from_normal
 
-from .conv_ae import score_windows, sensor_errors, train_ae
+from .conv_ae import sensor_errors, train_ae
+
+BAR_STRENGTH = 0.25
 
 
 def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np.ndarray, *,
-                  train_windows: np.ndarray | None = None, finetune: bool = False,
-                  threshold: str = "shared", bar_strength: float = 0.0,
-                  window: int = WINDOW, threshold_window: int = DAY_S, q: float = 99.0,
+                  train_windows: np.ndarray | None = None, finetune: bool = True,
+                  bar_strength: float = BAR_STRENGTH, window: int = WINDOW,
+                  threshold_window: int = DAY_S, q: float = 99.0,
                   update_every: int = 6 * 3_600, finetune_epochs: int = 3,
                   finetune_lr: float = 1e-4, finetune_stride: int = TRAIN_STRIDE,
                   min_update: int = 200, batch_size: int = 256, seed: int = 0,
-                  finetune_kwargs: dict | None = None,
                   device=None, verbose: bool = True) -> dict:
     """Score consecutive 2-D series (e.g. each client's attack data, in time order).
 
     Args:
         series: 2-D arrays ``(seconds, sensors)``, consecutive in time. The model
-            and the threshold history carry over from one to the next.
-        val_points: validation errors of the starting model, per second. For
-            ``threshold="shared"``: 1-D scores; they set the factor
-            (``factor_from_normal(val_points, q)``) and warm-start the rolling
-            median. For ``"per_sensor"``: 2-D ``(seconds, sensors)`` errors; they
-            set the fixed threshold on the ratio score and warm-start each
-            sensor's rolling median.
-        threshold: ``"shared"``, ``"per_sensor"`` or ``"hybrid"`` (see module
-            docstring). ``"hybrid"`` takes 2-D ``val_points`` like ``"per_sensor"``.
-        finetune_kwargs: extra arguments for ``train_ae`` during fine-tuning,
-            e.g. the same ``noise_std`` / ``weight_decay`` the model was trained with.
-        bar_strength: per-sensor only. 0 = one shared bar for all sensors;
-            > 0 divides each sensor's ratio by its own validation 99th
-            percentile raised to this power (``fit_sensor_bars``), up to 1 =
-            fully per-sensor bars. Higher catches more attacks but raises more
-            false alarms.
+            and the rolling-median history carry over from one to the next.
+        val_points: per-sensor validation errors of the starting model,
+            ``(seconds, sensors)`` (NaN rows allowed). They set the bars and the
+            fixed threshold, and warm-start each sensor's rolling median.
         train_windows: training windows for replay. Required if ``finetune``.
-        finetune: if False, only the dynamic threshold is applied (no weight updates).
+        finetune: online fine-tuning on pseudo-normal windows (default on, as in
+            both of our models). If False, the weights are never updated.
+        bar_strength: 0 = one shared bar for all sensors, 1 = fully per-sensor
+            bars; 0.25 is what we use.
+        q: percentile of the validation score used as the alarm threshold.
 
     Returns ``{"scores", "thresholds"}`` (one array of window scores and one of
     window thresholds per series, aligned with ``make_windows(x, window, 1)``),
-    plus ``"factor"`` and ``"updates"`` (one log row per block).
+    plus ``"factor"`` (the fixed threshold), ``"val_scores"`` (the validation
+    score per second it was fitted on, NaN warm-up rows removed) and
+    ``"updates"`` (one log row per block).
     """
     if finetune and train_windows is None:
         raise ValueError("finetune=True needs train_windows for replay")
-    if threshold not in ("shared", "per_sensor", "hybrid"):
-        raise ValueError("threshold must be 'shared', 'per_sensor' or 'hybrid'")
-    hybrid = threshold == "hybrid"
-    per_sensor = threshold in ("per_sensor", "hybrid")
     rng = np.random.default_rng(seed)
     history = np.asarray(val_points, dtype=float)
-    if per_sensor:
-        if history.ndim != 2:
-            raise ValueError(f"threshold={threshold!r} needs 2-D val_points (seconds, sensors)")
-        history = history[~np.isnan(history).all(axis=1)]
-        bars = (fit_sensor_bars(history, threshold_window, q, strength=bar_strength)
-                if bar_strength > 0 else None)
-        val_scores = per_sensor_dynamic_scores(history, None, threshold_window, bars=bars)
-        if hybrid:   # put both scores on the same scale, then threshold their maximum
-            val_shared = shared_dynamic_scores(history, None, threshold_window)
-            ps_scale = threshold_from_normal(val_scores, q=q)
-            sh_scale = threshold_from_normal(val_shared, q=q)
-            val_scores = np.fmax(val_scores / ps_scale, val_shared / sh_scale)
-        factor = threshold_from_normal(val_scores, q=q)        # fixed threshold on the ratio score
-    else:
-        history = history[~np.isnan(history)]
-        factor = factor_from_normal(history, q)
+    if history.ndim != 2:
+        raise ValueError("val_points must be 2-D per-sensor errors (seconds, sensors)")
+    history = history[~np.isnan(history).all(axis=1)]
+    bars = fit_sensor_bars(history, threshold_window, q, strength=bar_strength) if bar_strength > 0 else None
+    val_scores = per_sensor_dynamic_scores(history, None, threshold_window, bars=bars)
+    factor = threshold_from_normal(val_scores, q=q)        # fixed threshold on the ratio score
     scores_out, thr_out, updates = [], [], []
 
     for k, x in enumerate(series):
         w = make_windows(x, window, 1)
         s_all = np.empty(len(w))
-        t_all = np.empty(len(w))
         for a in range(0, len(w), update_every):
             b = min(a + update_every, len(w))
-            if per_sensor:                                          # model before this block's update
-                e = sensor_errors(model, w[a:b], device=device)
-                s = per_sensor_dynamic_scores(e, history, threshold_window, bars=bars)
-                if hybrid:
-                    sh = shared_dynamic_scores(e, history, threshold_window)
-                    s = np.fmax(s / ps_scale, sh / sh_scale)
-                t = np.full(len(s), factor)
-                history = np.vstack([history, e])[-threshold_window:]
-            else:
-                s = score_windows(model, w[a:b], device=device)
-                t = rolling_threshold(s, history, threshold_window, factor)
-                history = np.concatenate([history, s])[-threshold_window:]
-            s_all[a:b], t_all[a:b] = s, t
+            e = sensor_errors(model, w[a:b], device=device)           # model before this block's update
+            s = per_sensor_dynamic_scores(e, history, threshold_window, bars=bars)
+            history = np.vstack([history, e])[-threshold_window:]
+            s_all[a:b] = s
 
-            row = {"series": k, "start": a, "end": b, "alarm_rate": float(np.nanmean(s > t))}
+            row = {"series": k, "start": a, "end": b, "alarm_rate": float(np.nanmean(s > factor))}
             if finetune:
-                calm = a + np.flatnonzero(s < t)                    # pseudo-normal windows (NaN t -> False)
+                calm = a + np.flatnonzero(s < factor)                 # pseudo-normal windows (NaN -> False)
                 calm = calm[::finetune_stride]
                 row["n_finetune"] = len(calm)
                 if len(calm) >= min_update:
@@ -147,7 +101,7 @@ def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np
                     batch = np.concatenate([w[calm], train_windows[replay]])
                     train_ae(model, batch, epochs=finetune_epochs, batch_size=batch_size,
                              lr=finetune_lr, device=device, seed=int(rng.integers(1 << 31)),
-                             verbose=False, **(finetune_kwargs or {}))
+                             verbose=False)
                     row["updated"] = True
                 else:
                     row["updated"] = False
@@ -158,5 +112,6 @@ def stream_scores(model: nn.Module, series: Sequence[np.ndarray], val_points: np
                 print(f"  series {k} seconds {a:>6}-{b:<6} alarms {row['alarm_rate']:.1%}{extra}",
                       flush=True)
         scores_out.append(s_all)
-        thr_out.append(t_all)
-    return {"scores": scores_out, "thresholds": thr_out, "factor": factor, "updates": updates}
+        thr_out.append(np.full(len(w), factor))
+    return {"scores": scores_out, "thresholds": thr_out, "factor": factor,
+            "val_scores": val_scores, "updates": updates}
