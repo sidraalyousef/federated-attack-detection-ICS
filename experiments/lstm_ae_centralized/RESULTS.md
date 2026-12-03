@@ -8,9 +8,13 @@ Reproduce (from the repo root; about 13 min on a laptop CPU):
 
 ```bash
 python -m experiments.lstm_ae_centralized                       # default sensors
-python -m experiments.lstm_ae_centralized --drop-drifting --out experiments/lstm_ae_centralized/outputs/drop_drifting
-python -m experiments.lstm_ae_per_sensor_error                  # which sensors cause the false alarms
+python -m experiments.lstm_ae_centralized --drop-drifting       # drifting analysers dropped
+python -m experiments.lstm_ae_per_sensor_error                  # which sensors cause the false alarms (latest default run)
 ```
+
+Each run now gets its own folder under `experiments/lstm_ae_centralized/outputs/<run_id>/` and a
+registry file in `experiments/registry/` (see the README, "Running an experiment"). The numbers
+below were produced before run tracking was added, with the same code paths.
 
 ## Setup
 
