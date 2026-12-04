@@ -6,8 +6,13 @@ Six LSTM-AE variants, each trained from scratch (seed 0, all 43 sensors, 40,234 
 Reproduce (from the repo root; training takes 30 to 70 min per variant on a laptop CPU):
 
 ```bash
-python -m experiments.lstm_ae_tuning --variants base long wide deep noise_0.05 sensormask_0.1 --threads 4
+python -m experiments.lstm_ae_tuning --variants base long wide deep --threads 4
 ```
+
+The denoising variants (`noise_0.05`, `sensormask_0.1`, `wide_noise`) used `train_ae` noise options that were
+later removed from `src/models/conv_ae.py` because they did not help either model. They were run on `main` at
+`4e6195c` (before that cleanup) and cannot be rerun on the current code. The LSTM models we keep are in
+`experiments/lstm_ae_winners.py`.
 
 `fixed`: window MSE, one threshold = 99th percentile of validation (the old rule).
 `psb_dynamic`: Sid's drift-robust rule (`src/eval/adaptive.py`): each sensor's error divided by its own past-24 h

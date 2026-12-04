@@ -17,9 +17,13 @@ Variants (what they change, and why for an LSTM):
                     wider bottleneck.
 ``deep``            2 stacked LSTM layers with dropout 0.1 between them (the only place
                     ``nn.LSTM`` applies dropout).
-``noise_0.05``      denoising AE: Gaussian noise (std 0.05 of the 0-1 scale) on the input.
-``sensormask_0.1``  denoising AE: a sensor's whole window zeroed with probability 0.1, so
-                    the model rebuilds a sensor from the others.
+
+Three denoising variants were also run (``noise_0.05``, ``sensormask_0.1`` and
+``wide_noise``: Gaussian input noise and sensor masking). They used the noise options of
+``train_ae`` that were later removed from ``src/models/conv_ae.py`` because they did not
+help either model, so they are no longer in ``VARIANTS``. Their results stay in
+``experiments/lstm_ae_tuning/RESULTS.md`` (run on ``main`` at ``4e6195c``).
+The models we keep are in ``experiments/lstm_ae_winners.py``.
 
 How to read the results (important). The reconstruction loss on the normal validation days
 (``val_loss``) is the only number that may be used to choose a variant: it needs no attack
@@ -49,7 +53,6 @@ import numpy as np
 import pandas as pd
 import torch
 
-from experiments.conv_ae_adaptive import to_points
 from src.data_loaders.clients import client_windows, points_from_clients, split_clients
 from src.data_loaders.preprocessing import EVAL_STRIDE, WINDOW, make_windows, prepare_swat
 from src.eval import evaluate_groups, threshold_from_normal
@@ -66,12 +69,18 @@ VARIANTS: dict[str, tuple[dict, dict, int]] = {
     "long": ({}, {}, 60),
     "wide": ({"hidden": 128, "latent": 32}, {}, 30),
     "deep": ({"num_layers": 2, "dropout": 0.1}, {}, 30),
-    "noise_0.05": ({}, {"noise_std": 0.05}, 30),
-    "sensormask_0.1": ({}, {"sensor_mask_prob": 0.1}, 30),
-    # wide chosen by validation loss; noise_0.05 had the best test F1 (sensitivity only)
-    "wide_noise": ({"hidden": 128, "latent": 32}, {"noise_std": 0.05}, 30),
 }
 PIPELINES = ("fixed", "psb_dynamic", "psb_online")
+
+
+def to_points(window_values: np.ndarray, n_points: int) -> np.ndarray:
+    """Window values (stride 1) -> per second, each window's value on its last second.
+
+    Works for 1-D scores and 2-D per-sensor errors; the first WINDOW-1 rows are NaN.
+    """
+    out = np.full((n_points,) + window_values.shape[1:], np.nan)
+    out[WINDOW - 1:] = window_values
+    return out
 
 
 def parse_args():
@@ -126,10 +135,9 @@ def evaluate_pipeline(pipeline, model, d, clients, train_w, val_err, reg_kw, arg
         threshold = threshold_from_normal(val_mse, q=args.q)
     else:
         out = stream_scores(model, [c["attack"] for c in clients], val_err,
-                            threshold="per_sensor", bar_strength=args.bar_strength,
-                            train_windows=train_w, finetune=pipeline == "psb_online", q=args.q,
-                            seed=args.seed, device=args.device, verbose=False,
-                            finetune_kwargs=reg_kw)
+                            bar_strength=args.bar_strength, train_windows=train_w,
+                            finetune=pipeline == "psb_online", q=args.q,
+                            seed=args.seed, device=args.device, verbose=False)
         ratios = [ratio_to_threshold(s, t) for s, t in zip(out["scores"], out["thresholds"])]
         scores, labels, groups = points_from_clients(ratios, clients)
         threshold = 1.0
