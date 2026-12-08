@@ -119,6 +119,12 @@ rule rejected them, so they are not adopted.
 - Transient bars: **off** (not kept on SWaT).
 - Everything else as the winners: psb bar strength 0.25, alarm level = validation q99, online
   fine-tuning every 6 h (3 epochs, lr 1e-4, replay), SWA over epochs 11-20 for diffc.
+- Online fine-tuning: **plain**, as in the winners. The safe-FT guards (`safe_ft` in
+  `src/models/online.py`) are **not used** (decided 2026-12-08, before any HAI run; see
+  `RESULTS_safe_ft.md`): the poisoning test showed they don't stop slow drift being learned,
+  which was their purpose, and for psb the block skip can freeze the model during long drift.
+  Known limitation, stated for both datasets: online fine-tuning can absorb slow drift that the
+  detector doesn't see.
 - On HAI, only training and label-free calibration are allowed. Nothing changes after seeing
   HAI attack results.
 
