@@ -55,7 +55,9 @@ def per_sensor_ratios(errors, history=None, window: int = DAY_S, min_periods: in
                       bars: np.ndarray | None = None) -> np.ndarray:
     """``error_i / past median of error_i / bar_i``, shape ``(seconds, sensors)``,
     NaN where the median is not defined yet. ``errors`` and ``history`` are
-    ``(seconds, sensors)``."""
+    ``(seconds, sensors)``. ``bars`` is one bar per sensor ``(sensors,)`` or one
+    per second and sensor ``(seconds, sensors)`` (transient bars,
+    ``src.eval.transient``)."""
     e = np.asarray(errors, dtype=float)
     med = rolling_median(e, history, window, min_periods)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -75,10 +77,24 @@ def per_sensor_dynamic_scores(errors, history=None, window: int = DAY_S,
     same way (validation compared with its own past). Rows where every ratio is
     NaN stay NaN.
     """
-    r = per_sensor_ratios(errors, history, window, min_periods, bars)
+    return max_ratio(per_sensor_ratios(errors, history, window, min_periods, bars))
+
+
+def max_ratio(ratios) -> np.ndarray:
+    """Largest ratio per row (NaN ignored); rows where every ratio is NaN stay NaN."""
+    r = np.asarray(ratios, dtype=float)
     nan_rows = np.isnan(r).all(axis=1)
     out = np.where(np.isnan(r), -np.inf, r).max(axis=1).astype(float)
     out[nan_rows] = np.nan
+    return out
+
+
+def top_channel(ratios) -> np.ndarray:
+    """Index of the largest ratio per row (the channel that sets the score); -1 if all NaN."""
+    r = np.asarray(ratios, dtype=float)
+    nan_rows = np.isnan(r).all(axis=1)
+    out = np.where(np.isnan(r), -np.inf, r).argmax(axis=1)
+    out[nan_rows] = -1
     return out
 
 
