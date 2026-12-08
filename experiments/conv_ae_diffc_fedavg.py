@@ -2,8 +2,16 @@
 
 Same model and alarm rule as ``diffc`` in ``experiments.conv_ae_winners``, with:
 
+* **Channels:** ``--diff-rule`` picks which sensors get a lag-10 difference
+  channel (``experiments.conv_ae_winners.data_for``). ``S2`` (default) uses the
+  SWaT tag names (LIT + FIT): 43 + 12 = 55 channels. ``D1`` / ``D2`` infer the
+  channel kinds from the training data (``src.data_loaders.channel_profile``),
+  so they work on any dataset; on SWaT, D1 gives 43 + 25 = 68 channels. The
+  model size follows the data. **On HAI, run with ``--diff-rule D1``** (frozen
+  recipe, see ``experiments/conv_ae_winners/RESULTS_generic.md``): S2 needs
+  SWaT tag names.
 * **Training:** FedAvg over the time clients. Each round every client trains the
-  global ``ConvAE(55)`` on its own normal windows; the server averages the
+  global ``ConvAE(n_channels)`` on its own normal windows; the server averages the
   weights, weighted by the number of windows.
 * **SWA:** applied on the server, to the global weights of the later rounds
   (default: the second half). ``train_ae(weight_avg="swa")`` with one local
@@ -23,6 +31,7 @@ Run from the repo root:
 
     python -m experiments.conv_ae_diffc_fedavg --rounds 2 --no-register   # quick check
     python -m experiments.conv_ae_diffc_fedavg --seed 0                   # full run
+    python -m experiments.conv_ae_diffc_fedavg --seed 0 --diff-rule D1    # name-free channels
 
 Watch it live (second terminal):
 
@@ -77,6 +86,9 @@ def parse_args():
     p.add_argument("--swa-start", type=int, default=None,
                    help="first round whose global weights are averaged (default rounds//2+1)")
     p.add_argument("--no-finetune", action="store_true", help="no online fine-tuning")
+    p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"],
+                   help="difference channels: S2 (SWaT tag names, default) or D1/D2 "
+                        "(kinds inferred from training data; D1 is the frozen HAI recipe)")
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
@@ -89,6 +101,16 @@ def parse_args():
     if not 1 <= a.swa_start <= a.rounds:
         p.error("--swa-start must be between 1 and --rounds")
     return a
+
+
+def load_data(raw_dir, rule: str = "S2") -> dict:
+    """SWaT with the difference channels of ``rule`` added (see ``data_for``)."""
+    return data_for("diffc", prepare_swat(raw_dir), rule=rule)
+
+
+def run_name(n_clients: int, rule: str = "S2") -> str:
+    """S2 keeps the old name, other rules add theirs (``FedAvg diffc_psb SWA D1 time-5``)."""
+    return f"FedAvg diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
 
 
 def train_federated(clients, args, run):
@@ -169,11 +191,16 @@ def stream_client(global_state, client, args, run):
 def main():
     args = parse_args()
     print("Loading and preprocessing SWaT ...", flush=True)
-    d = data_for("diffc", prepare_swat(args.raw_dir))
+    d = load_data(args.raw_dir, args.diff_rule)
+    n_diff = len(d["features"]) - len(d["diff_scale"])
+    print(f"diff rule {args.diff_rule}: {n_diff} sensors + {len(d['diff_scale'])} differences "
+          f"= {d['train'].shape[1]} channels", flush=True)
     clients = split_clients(d, n_clients=args.clients)
-    name = f"FedAvg diffc_psb SWA time-{args.clients}"
+    name = run_name(args.clients, args.diff_rule)
     config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
-              "n_sensors": int(d["train"].shape[1]), "rounds": args.rounds,
+              "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
+              "diff_channels": [f for f in d["features"] if f.startswith(f"d{d['diff_lag']}_")],
+              "rounds": args.rounds,
               "local_epochs": args.local_epochs, "swa_start": args.swa_start,
               "swa": "server, over global weights", "finetune": not args.no_finetune,
               "alarm_rule": "psb, fitted per client", "strategy": "FedAvg",

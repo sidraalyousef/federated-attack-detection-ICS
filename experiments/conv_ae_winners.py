@@ -46,6 +46,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
 import time
 from pathlib import Path
 
@@ -100,7 +101,10 @@ def parse_args():
     p.add_argument("--skip-plain", action="store_true",
                    help="only the --safe-ft / --no-ft variants")
     p.add_argument("--train-only", action="store_true", help="train / cache weights, then stop")
-    p.add_argument("--threads", type=int, default=None, help="torch CPU threads")
+    p.add_argument("--threads", type=int, default=3,
+                   help="torch CPU threads (default 3; also set OMP_NUM_THREADS to the same "
+                        "value). Training and fine-tuning numerics depend on it, so keep it "
+                        "fixed across runs that are compared")
     return p.parse_args()
 
 
@@ -220,6 +224,10 @@ def main():
     args = parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
+    omp = os.environ.get("OMP_NUM_THREADS")
+    if args.threads and omp != str(args.threads):
+        print(f"WARNING: OMP_NUM_THREADS={omp}, --threads {args.threads}: set both to the same "
+              "value for reproducible numbers", flush=True)
     (args.out / "scores").mkdir(parents=True, exist_ok=True)
     print("Loading and preprocessing SWaT ...", flush=True)
     d0 = prepare_swat(args.raw_dir)
@@ -270,10 +278,13 @@ def main():
         rows.append({"model": "random", "seed": 0, "split": split, **metrics(s_r, y, g, clients)})
 
     runs = pd.DataFrame(rows)
+    runs["threads"] = torch.get_num_threads()
+    runs["omp_num_threads"] = omp
     runs.to_csv(args.out / "runs.csv", index=False)
     if upd:
         pd.DataFrame(upd).to_csv(args.out / "updates.csv", index=False)
-    cols = [c for c in runs.columns if c not in ("model", "seed", "split")]
+    cols = [c for c in runs.columns
+            if c not in ("model", "seed", "split", "threads", "omp_num_threads")]
     summary = runs.groupby(["split", "model"], sort=False)[cols].agg(["mean", "std"])
     summary.to_csv(args.out / "summary.csv")
     pd.set_option("display.width", 220)
