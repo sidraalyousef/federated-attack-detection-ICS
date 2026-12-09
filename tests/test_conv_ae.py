@@ -108,3 +108,35 @@ def test_prox_mu_must_be_non_negative():
     with pytest.raises(ValueError):
         train_ae(ConvAE(F, W), make_windows(_data(200), W, 10), epochs=1, device="cpu",
                  verbose=False, prox_mu=-1.0)
+
+
+def test_stage_conv_ae_shares_everything_but_the_sensor_layers():
+    from src.models import StageConvAE, get_parameters, local_keys, shared_keys
+
+    small, big = StageConvAE(5, W), StageConvAE(14, W)
+    assert local_keys(small) == ["encoder.0.weight", "encoder.0.bias",
+                                 "decoder.4.weight", "decoder.4.bias"]
+    assert ([a.shape for a in get_parameters(small, shared_keys(small))]
+            == [a.shape for a in get_parameters(big, shared_keys(big))])
+
+
+def test_prox_term_leaves_local_layers_free():
+    from src.models import StageConvAE, local_keys
+
+    windows = make_windows(_data(400)[:, :9], W, 10)
+
+    def moved(mu):
+        torch.manual_seed(0)
+        m = StageConvAE(9, W)
+        start = {k: v.clone() for k, v in m.state_dict().items()}
+        train_ae(m, windows, epochs=2, batch_size=16, lr=1e-2, device="cpu", seed=1,
+                 verbose=False, prox_mu=mu)
+        lk = set(local_keys(m))
+        d = {"local": 0.0, "shared": 0.0}
+        for k, v in m.state_dict().items():
+            d["local" if k in lk else "shared"] += ((v - start[k]) ** 2).sum().item()
+        return d
+
+    free, pulled = moved(0.0), moved(100.0)
+    assert pulled["shared"] < 0.5 * free["shared"]
+    assert pulled["local"] > 0.5 * free["local"]
