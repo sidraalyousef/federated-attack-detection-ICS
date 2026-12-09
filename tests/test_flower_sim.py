@@ -13,7 +13,7 @@ import pytest
 pytest.importorskip("ray")
 
 import experiments.conv_ae_diffc_fedavg as inproc
-import experiments.conv_ae_diffc_flower as flower
+import experiments.conv_ae_diffc_flower_fedprox as flower
 
 F = 12
 
