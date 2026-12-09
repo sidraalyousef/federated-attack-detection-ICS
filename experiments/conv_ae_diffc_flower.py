@@ -126,12 +126,17 @@ def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2") -> str:
 
 # --------------------------------------------------------------------------- client side
 
-_CACHE: dict[str, dict] = {}  # per Ray worker: data file -> arrays and windows
+_CACHE: dict[str, dict] = {}  # per Ray worker: the last data file it loaded
 
 
 def _client_data(path: str) -> dict:
-    """A client's own data (train, val, attack), loaded once per worker process."""
+    """A client's own data (train, val, attack).
+
+    A Ray worker can serve several clients one after another; it keeps only the
+    last one in memory (reloading a file is fast), so memory stays at one client.
+    """
     if path not in _CACHE:
+        _CACHE.clear()
         z = np.load(path)
         d = {k: np.ascontiguousarray(z[k]) for k in ("train", "val", "attack")}
         d["train_w"] = make_windows(d["train"], WINDOW, TRAIN_STRIDE)
@@ -205,8 +210,26 @@ def make_client_app(cfg: dict) -> ClientApp:
 
 # --------------------------------------------------------------------------- server side
 
+def check_replies(replies, what: str) -> list:
+    """All replies, or an error if any client failed.
+
+    Flower's strategies drop failed clients and carry on with the rest; here a
+    round with a missing client would silently change the experiment, so the
+    run stops instead (most often a worker killed for lack of memory).
+    """
+    replies = list(replies)
+    failed = [r for r in replies if r.has_error()]
+    if failed:
+        reason = (failed[0].error.reason or "").split(";")[0][:300]
+        raise RuntimeError(f"{len(failed)} of {len(replies)} clients failed during {what}: "
+                           f"{reason}. Stopping: a round without every client is not "
+                           "the experiment (see --client-cpus and the VM's memory).")
+    return replies
+
+
 class _Logged:
-    """Logs every client's reply (and the aggregate) to the run, live, each round."""
+    """Logs every client's reply (and the aggregate) to the run, live, each round,
+    and stops the run if a client failed."""
 
     def __init__(self, *a, run=None, names=(), **kw):
         super().__init__(*a, **kw)
@@ -221,7 +244,7 @@ class _Logged:
                     self.run.log_metrics(rnd, {f"{tag}/{name}": float(m[key])})
 
     def aggregate_train(self, server_round, replies):
-        replies = list(replies)
+        replies = check_replies(replies, f"training in round {server_round}")
         self._per_client(replies, "train_loss", "fed/train_loss", server_round)
         if getattr(self, "proximal_mu", 0.0) > 0:
             self._per_client(replies, "prox_term", "fed/prox_term", server_round)
@@ -231,7 +254,7 @@ class _Logged:
         return arrays, agg
 
     def aggregate_evaluate(self, server_round, replies):
-        replies = list(replies)
+        replies = check_replies(replies, f"evaluation in round {server_round}")
         self._per_client(replies, "eval_loss", "fed/val_loss", server_round)
         agg = super().aggregate_evaluate(server_round, replies)
         if agg is not None and "eval_loss" in agg:
@@ -286,7 +309,8 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
         content = RecordDict({"arrays": ArrayRecord(final),
                               "config": ConfigRecord({"seed": args.seed,
                                                       "finetune": int(not args.no_finetune)})})
-        msgs = [grid.create_message(content, MessageType.QUERY, node_id, group_id="detect")
+        msgs = [Message(content=content, dst_node_id=node_id,
+                        message_type=MessageType.QUERY, group_id="detect")
                 for node_id in grid.get_node_ids()]
         ratios, swa_val = {}, {}
         for reply in grid.send_and_receive(msgs):

@@ -61,3 +61,20 @@ def test_flower_fedavg_matches_in_process_and_fedprox_differs(tmp_path, monkeypa
     assert fed["splits"]["C2-C5 (test)"]["raw_f1"] == pytest.approx(
         ref["splits"]["C2-C5 (test)"]["raw_f1"], abs=1e-3)
     assert prox["swa_val_loss"] != pytest.approx(fed["swa_val_loss"], rel=1e-4)
+
+
+class _Reply:
+    def __init__(self, error=None):
+        self.error = error
+
+    def has_error(self):
+        return self.error is not None
+
+
+def test_failed_client_stops_the_run():
+    from flwr.app import Error
+
+    ok = [_Reply(), _Reply()]
+    assert flower.check_replies(ok, "training") == ok
+    with pytest.raises(RuntimeError, match="1 of 3 clients failed during training"):
+        flower.check_replies([*ok, _Reply(Error(1, "worker killed; details"))], "training")
