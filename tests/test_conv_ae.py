@@ -71,3 +71,40 @@ def test_training_is_reproducible():
         runs.append(train_ae(m, windows, epochs=2, batch_size=8, device="cpu",
                              seed=1, verbose=False)[-1]["train_loss"])
     assert runs[0] == pytest.approx(runs[1])
+
+
+def test_prox_mu_zero_is_plain_training():
+    windows = make_windows(_data(400), W, 10)
+    out = []
+    for mu in (None, 0.0):
+        torch.manual_seed(0)
+        m = ConvAE(F, W)
+        kw = {} if mu is None else {"prox_mu": mu}
+        train_ae(m, windows, epochs=2, batch_size=16, device="cpu", seed=1, verbose=False, **kw)
+        out.append([p.detach().clone() for p in m.parameters()])
+    for a, b in zip(*out):
+        assert torch.equal(a, b)
+
+
+def test_prox_mu_keeps_weights_near_start():
+    windows = make_windows(_data(400), W, 10)
+
+    def drift(mu):
+        torch.manual_seed(0)
+        m = ConvAE(F, W)
+        start = [p.detach().clone() for p in m.parameters()]
+        hist = train_ae(m, windows, epochs=2, batch_size=16, lr=1e-2, device="cpu", seed=1,
+                        verbose=False, prox_mu=mu)
+        d = sum(((p.detach() - p0) ** 2).sum().item() for p, p0 in zip(m.parameters(), start))
+        return d, hist
+
+    plain, h0 = drift(0.0)
+    pulled, h1 = drift(10.0)
+    assert pulled < plain
+    assert "prox_term" not in h0[-1] and h1[-1]["prox_term"] >= 0
+
+
+def test_prox_mu_must_be_non_negative():
+    with pytest.raises(ValueError):
+        train_ae(ConvAE(F, W), make_windows(_data(200), W, 10), epochs=1, device="cpu",
+                 verbose=False, prox_mu=-1.0)

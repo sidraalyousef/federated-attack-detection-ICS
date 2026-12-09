@@ -96,7 +96,8 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
              batch_size: int = 256, lr: float = 1e-3,
              val_windows: np.ndarray | None = None, device=None, seed: int = 0,
              verbose: bool = True, weight_avg: str | None = None,
-             swa_start: int | None = None, on_epoch=None) -> list[dict]:
+             swa_start: int | None = None, on_epoch=None,
+             prox_mu: float = 0.0) -> list[dict]:
     """Train ``model`` to reconstruct ``train_windows`` (normal data only).
 
     Returns one dict per epoch: ``epoch``, ``train_loss`` and, if
@@ -112,6 +113,13 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
     dependent on the seed (used by diffc_psb). Models with BatchNorm are refused
     (their statistics would need a separate update pass). Per-epoch
     ``val_loss`` is of the running (not averaged) weights.
+
+    ``prox_mu`` (default 0, off): FedProx proximal term (Li et al. 2020). The
+    weights the model has when ``train_ae`` is called (in FedProx: the global
+    model) are kept, and ``prox_mu / 2 * ||w - w_start||^2`` is added to the
+    loss, so local training cannot drift far from them. ``train_loss`` stays
+    the plain MSE; the proximal term of the epoch is reported as ``prox_term``.
+    With ``prox_mu=0`` training is exactly the default.
 
     ``on_epoch`` (optional) is called with each epoch's row right after it is
     added to the history, e.g. ``run.epoch_logger()`` from ``src.tracking``.
@@ -133,6 +141,9 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
         if not 1 <= swa_start <= epochs:
             raise ValueError(f"swa_start must be in [1, {epochs}]")
         averaged = AveragedModel(model)
+    if prox_mu < 0:
+        raise ValueError("prox_mu must be >= 0")
+    w_start = [p.detach().clone() for p in model.parameters()] if prox_mu > 0 else None
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
     n = len(train_windows)
@@ -142,17 +153,25 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
         model.train()
         order = rng.permutation(n)
         total = 0.0
+        prox_total = 0.0
         for start in range(0, n, batch_size):
             idx = np.sort(order[start:start + batch_size])  # sorted: faster gather
             x = _batch(train_windows, idx, device)
             opt.zero_grad()
             loss = loss_fn(model(x), x)
-            loss.backward()
+            if w_start is not None:
+                prox = sum(((p - p0) ** 2).sum() for p, p0 in zip(model.parameters(), w_start))
+                prox_total += prox.item() * len(idx)
+                (loss + prox_mu / 2 * prox).backward()
+            else:
+                loss.backward()
             opt.step()
             total += loss.item() * len(idx)
         if averaged is not None and epoch >= swa_start:
             averaged.update_parameters(model)
         row = {"epoch": epoch, "train_loss": total / n}
+        if w_start is not None:
+            row["prox_term"] = prox_mu / 2 * prox_total / n
         if val_windows is not None:
             row["val_loss"] = float(score_windows(model, val_windows, device=device).mean())
         row["seconds"] = round(time.perf_counter() - t0, 1)
