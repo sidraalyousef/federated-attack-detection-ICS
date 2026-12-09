@@ -23,6 +23,11 @@ Run from the repo root:
     python -m experiments.conv_ae_diffc_flower --rounds 2 --no-register   # quick check
     python -m experiments.conv_ae_diffc_flower --seed 0                   # full run
 
+``--personalize-epochs N``: after FedAvg, each client trains the global (SWA) model
+for N more epochs on its own normal training windows before streaming (personalised
+FedAvg). Only the client's own normal data is used; the run logs each client's
+validation loss of the global and the personalised model.
+
 ``--cpus-per-client`` sets how many CPUs Ray gives each client, so how many
 clients train at the same time (lower RAM use with a higher value).
 """
@@ -54,6 +59,9 @@ def parse_args():
     p.add_argument("--swa-start", type=int, default=None,
                    help="first round whose global weights are averaged (default rounds//2+1)")
     p.add_argument("--no-finetune", action="store_true", help="no online fine-tuning")
+    p.add_argument("--personalize-epochs", type=int, default=0,
+                   help="after FedAvg, each client trains the global model this many epochs "
+                        "on its own normal train windows before streaming (0 = off)")
     p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"])
     p.add_argument("--cpus-per-client", type=int, default=2,
                    help="CPUs Ray reserves for each client (and torch threads per client)")
@@ -62,6 +70,8 @@ def parse_args():
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     a = p.parse_args()
+    if a.personalize_epochs < 0:
+        p.error("--personalize-epochs must be 0 or more")
     if a.rounds < 1 or a.local_epochs < 1:
         p.error("--rounds and --local-epochs must be at least 1")
     if a.swa_start is None:
@@ -71,8 +81,9 @@ def parse_args():
     return a
 
 
-def run_name(n_clients: int, rule: str = "S2") -> str:
-    return f"Flower FedAvg diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
+def run_name(n_clients: int, rule: str = "S2", personalize: int = 0) -> str:
+    return (f"Flower FedAvg diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
+            + (f" pers{personalize}" if personalize else ""))
 
 
 def train_flower(clients, args, run) -> tuple[list[np.ndarray], list[dict]]:
@@ -167,18 +178,41 @@ def train_flower(clients, args, run) -> tuple[list[np.ndarray], list[dict]]:
     return final, history
 
 
+def personalize(global_model, client, args, run):
+    """Client's starting weights for streaming, and its validation loss before/after.
+
+    With ``--personalize-epochs 0`` this is the global model unchanged. Otherwise the
+    client trains a copy of it on its own normal train windows (normal data only, no
+    attack labels), so it can fit its own part of the plant's drift. The validation
+    losses are on the client's own normal validation data.
+    """
+    model = ConvAE(n_features=client["train"].shape[1], window=WINDOW)
+    model.load_state_dict(global_model.state_dict())
+    val_w = make_windows(client["val"], WINDOW, EVAL_STRIDE)[::10]
+    out = {"global": float(score_windows(model, val_w, device=args.device).mean())}
+    if args.personalize_epochs > 0:
+        train_ae(model, make_windows(client["train"], WINDOW, TRAIN_STRIDE),
+                 epochs=args.personalize_epochs, seed=client_seed(args.seed, 0),
+                 device=args.device, verbose=False)
+        out["personalized"] = float(score_windows(model, val_w, device=args.device).mean())
+    run.log_metrics(args.rounds, {f"val_loss/{k}/{client['name']}": v for k, v in out.items()})
+    run.logger.info(f"{client['name']}  val loss " + "  ".join(f"{k} {v:.6f}" for k, v in out.items()))
+    return model.state_dict(), out
+
+
 def main():
     args = parse_args()
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     clients = split_clients(d, n_clients=args.clients)
-    name = run_name(args.clients, args.diff_rule)
+    name = run_name(args.clients, args.diff_rule, args.personalize_epochs)
     config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "rounds": args.rounds, "local_epochs": args.local_epochs,
               "swa_start": args.swa_start, "swa": "server, over global weights",
               "finetune": not args.no_finetune, "alarm_rule": "psb, fitted per client",
               "strategy": "FedAvg", "runner": "flower-simulation (ray)",
+              "personalize_epochs": args.personalize_epochs,
               "cpus_per_client": args.cpus_per_client, "seed": args.seed,
               "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
@@ -187,8 +221,12 @@ def main():
         model = ConvAE(n_features=d["train"].shape[1], window=WINDOW)
         set_parameters(model, final)
         torch.save(model.state_dict(), run.dir / "global_swa.pt")
-        ratios = [stream_client(model.state_dict(), c, args, run) for c in clients]
-        run.finish({"history": history, **report(clients, ratios, args.clients, args.rounds, run)})
+        ratios, client_val = [], {}
+        for c in clients:
+            state, client_val[c["name"]] = personalize(model, c, args, run)
+            ratios.append(stream_client(state, c, args, run))
+        run.finish({"history": history, "client_val_loss": client_val,
+                    **report(clients, ratios, args.clients, args.rounds, run)})
 
 
 if __name__ == "__main__":
