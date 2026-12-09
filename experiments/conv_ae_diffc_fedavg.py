@@ -77,8 +77,9 @@ from src.tracking import scalars, start_run
 EXPERIMENT = "conv_ae_diffc_fedavg"
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+def build_parser(description: str) -> argparse.ArgumentParser:
+    """Command-line options shared with ``experiments.conv_ae_diffc_fedprox``."""
+    p = argparse.ArgumentParser(description=description)
     p.add_argument("--raw-dir", default="data/raw/swat")
     p.add_argument("--clients", type=int, default=5, choices=(3, 5))
     p.add_argument("--rounds", type=int, default=20)
@@ -93,7 +94,10 @@ def parse_args():
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
-    a = p.parse_args()
+    return p
+
+
+def check_args(p: argparse.ArgumentParser, a: argparse.Namespace) -> argparse.Namespace:
     if a.rounds < 1 or a.local_epochs < 1:
         p.error("--rounds and --local-epochs must be at least 1")
     if a.swa_start is None:
@@ -101,6 +105,11 @@ def parse_args():
     if not 1 <= a.swa_start <= a.rounds:
         p.error("--swa-start must be between 1 and --rounds")
     return a
+
+
+def parse_args():
+    p = build_parser(__doc__.split("\n")[0])
+    return check_args(p, p.parse_args())
 
 
 def load_data(raw_dir, rule: str = "S2") -> dict:
@@ -113,8 +122,11 @@ def run_name(n_clients: int, rule: str = "S2") -> str:
     return f"FedAvg diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
 
 
-def train_federated(clients, args, run):
-    """FedAvg + server-side SWA. Returns the averaged global model."""
+def train_federated(clients, args, run, prox_mu: float = 0.0):
+    """FedAvg + server-side SWA. Returns the averaged global model.
+
+    ``prox_mu > 0`` turns local training into FedProx (``train_ae(prox_mu=...)``);
+    the server side (weighted average, SWA) is the same."""
     torch.manual_seed(args.seed)
     n_features = clients[0]["train"].shape[1]
     model = ConvAE(n_features=n_features, window=WINDOW)
@@ -135,11 +147,14 @@ def train_federated(clients, args, run):
             set_parameters(model, global_params)
             history = train_ae(model, w, epochs=args.local_epochs,
                                seed=client_seed(args.seed, rnd), device=args.device,
-                               verbose=False)
+                               verbose=False, prox_mu=prox_mu)
             results.append((get_parameters(model), len(w)))
             loss = history[-1]["train_loss"]
-            run.log_metrics(rnd, {f"fed/train_loss/{c['name']}": loss})
-            run.logger.info(f"round {rnd}/{args.rounds}  {c['name']}  train {loss:.6f}")
+            prox = history[-1].get("prox_term")
+            run.log_metrics(rnd, {f"fed/train_loss/{c['name']}": loss,
+                                  f"fed/prox_term/{c['name']}": prox})
+            run.logger.info(f"round {rnd}/{args.rounds}  {c['name']}  train {loss:.6f}"
+                            + (f"  prox {prox:.2e}" if prox is not None else ""))
         global_params = aggregate(results)
         mean, per_client = val_losses(global_params)
         run.log_metrics(rnd, {"fed/val_loss": mean,
@@ -209,35 +224,40 @@ def main():
                    register=not args.no_register) as run:
         run.logger.info(f"live view: tensorboard --logdir {run.dir / 'tb'} --reload_interval 5")
         model, results = train_federated(clients, args, run)
+        evaluate_clients(model, clients, args, run, results)
 
-        ratios, per_client = [], {}
-        for c in clients:
-            r = stream_client(model.state_dict(), c, args, run)
-            ratios.append(r)
-            s, y, g = points_from_clients([r], [c])
-            if y.any():
-                m = metrics(s, y, g, [c["name"]])
-            else:  # no attacks (C4): only false alarms mean anything
-                res = evaluate(s, y, 1.0)
-                m = {"fpr": res["fpr"], "n_false_alarms": res["n_false_alarms"]}
-            per_client[c["name"]] = m
-            run.log_metrics(args.rounds, scalars(m, f"test/{c['name']}/"))
-            run.logger.info(f"{c['name']} done: " + ", ".join(
-                f"{k} {v:.3f}" for k, v in scalars(m).items() if k in ("raw_f1", "fpr", "attacks")))
 
-        scores, labels, groups = points_from_clients(ratios, clients)
-        np.savez_compressed(run.dir / "scores.npz", scores=scores.astype(np.float32),
-                            labels=labels, groups=groups)
-        # C1 / C2-C5 grouping is defined for the 5-client split only.
-        splits = SPLITS if args.clients == 5 else {"whole file": [c["name"] for c in clients]}
-        by_split = {k: metrics(scores, labels, groups, v) for k, v in splits.items()}
-        for k, m in by_split.items():
-            tag = k.split(" ")[0]
-            run.log_metrics(args.rounds, scalars(m, f"test/{tag}/"))
-            run.logger.info(f"{k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
-                            f"attacks {m['attacks']}/{m['n_attacks']}")
-        run.finish({**results, "pooled": pooled_evaluate(scores, labels, groups, 1.0),
-                    "splits": by_split, "per_client": per_client})
+def evaluate_clients(model, clients, args, run, results):
+    """Stream every client from the final global model, log and save the metrics,
+    and finish ``run``. Shared with ``experiments.conv_ae_diffc_fedprox``."""
+    ratios, per_client = [], {}
+    for c in clients:
+        r = stream_client(model.state_dict(), c, args, run)
+        ratios.append(r)
+        s, y, g = points_from_clients([r], [c])
+        if y.any():
+            m = metrics(s, y, g, [c["name"]])
+        else:  # no attacks (C4): only false alarms mean anything
+            res = evaluate(s, y, 1.0)
+            m = {"fpr": res["fpr"], "n_false_alarms": res["n_false_alarms"]}
+        per_client[c["name"]] = m
+        run.log_metrics(args.rounds, scalars(m, f"test/{c['name']}/"))
+        run.logger.info(f"{c['name']} done: " + ", ".join(
+            f"{k} {v:.3f}" for k, v in scalars(m).items() if k in ("raw_f1", "fpr", "attacks")))
+
+    scores, labels, groups = points_from_clients(ratios, clients)
+    np.savez_compressed(run.dir / "scores.npz", scores=scores.astype(np.float32),
+                        labels=labels, groups=groups)
+    # C1 / C2-C5 grouping is defined for the 5-client split only.
+    splits = SPLITS if args.clients == 5 else {"whole file": [c["name"] for c in clients]}
+    by_split = {k: metrics(scores, labels, groups, v) for k, v in splits.items()}
+    for k, m in by_split.items():
+        tag = k.split(" ")[0]
+        run.log_metrics(args.rounds, scalars(m, f"test/{tag}/"))
+        run.logger.info(f"{k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
+                        f"attacks {m['attacks']}/{m['n_attacks']}")
+    run.finish({**results, "pooled": pooled_evaluate(scores, labels, groups, 1.0),
+                "splits": by_split, "per_client": per_client})
 
 
 if __name__ == "__main__":
