@@ -27,6 +27,21 @@ Fowzi's ``experiments.conv_ae_diffc_flower`` is the team's FedAvg (+ personalisa
 Flower run; this script adds FedProx and runs the detection phase on the clients
 (as a Flower ``query`` message) instead of on the server process.
 
+Client splits (``--split``):
+
+* ``time`` (default): ``split_clients``, 5 clients C1-C5, each a stretch of time
+  with all channels. The whole ``ConvAE`` is shared.
+* ``stage``: ``split_clients_by_stage``, 5 clients S1, S2, S3, S4, S5+6, each a
+  plant stage with only its own channels (difference channels go with their
+  sensor's stage), over the whole recording. The model is ``StageConvAE``: the
+  first and last convolution (the layers that touch the channels) stay on the
+  client, the rest is shared and averaged; FedProx's proximal term only covers
+  the shared part. Server-side SWA averages the shared part; each client averages
+  its own sensor layers over the same rounds. Every stage streams the whole
+  attack file; the plant raises an alarm when any stage is above its own
+  threshold (``src.eval.vertical``). That plant-wide score is reported on the
+  same C1 / C2-C5 periods as the time split, plus per-stage results.
+
 Differences to the in-process scripts: clients can train in parallel (Ray), and
 the weighted average is Flower's. With the same seed the numbers should be very
 close to ``conv_ae_diffc_fedavg`` / ``conv_ae_diffc_fedprox``, not bit-identical
@@ -41,6 +56,8 @@ Run from the repo root:
     python -m experiments.conv_ae_diffc_flower_fedprox --strategy fedavg --rounds 2 --no-register   # quick check
     python -m experiments.conv_ae_diffc_flower_fedprox --strategy fedavg --seed 0
     python -m experiments.conv_ae_diffc_flower_fedprox --strategy fedprox --mu 0.01 --seed 0
+    python -m experiments.conv_ae_diffc_flower_fedprox --split stage --strategy fedavg --seed 0
+    python -m experiments.conv_ae_diffc_flower_fedprox --split stage --strategy fedprox --mu 0.01 --seed 0
 
 ``--client-cpus`` (default 2) is the number of CPU cores each virtual client
 gets; Ray runs ``cores // client-cpus`` clients at the same time.
@@ -79,7 +96,12 @@ from flwr.simulation import run_simulation
 
 from experiments.conv_ae_diffc_fedavg import build_parser, check_args, load_data
 from experiments.conv_ae_winners import SPLITS, metrics
-from src.data_loaders.clients import points_from_clients, split_clients
+from src.data_loaders.clients import (
+    attack_bounds,
+    points_from_clients,
+    split_clients,
+    split_clients_by_stage,
+)
 from src.data_loaders.preprocessing import (
     EVAL_STRIDE,
     TRAIN_STRIDE,
@@ -89,8 +111,17 @@ from src.data_loaders.preprocessing import (
 from src.eval import evaluate
 from src.eval.adaptive import ratio_to_threshold
 from src.eval.federated import pooled_evaluate
+from src.eval.vertical import evaluate_any_alarm, evaluate_stages, points_from_stages
 from src.federated.fedavg import client_seed
-from src.models import ConvAE, score_windows, sensor_errors, train_ae
+from src.models import (
+    ConvAE,
+    StageConvAE,
+    local_keys,
+    score_windows,
+    sensor_errors,
+    shared_keys,
+    train_ae,
+)
 from src.models.online import stream_scores
 from src.tracking import scalars, start_run
 
@@ -99,6 +130,8 @@ EXPERIMENT = "conv_ae_diffc_flower_fedprox"
 
 def parse_args():
     p = build_parser(__doc__.split("\n")[0])
+    p.add_argument("--split", choices=["time", "stage"], default="time",
+                   help="time: clients C1-C5 by time; stage: clients S1-S5+6 by plant stage")
     p.add_argument("--strategy", choices=["fedavg", "fedprox"], default="fedavg")
     p.add_argument("--mu", type=float, default=None,
                    help="FedProx proximal weight (default 0.01; only with --strategy fedprox)")
@@ -122,10 +155,17 @@ def parse_args():
     return a
 
 
-def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2") -> str:
-    """e.g. ``Flower FedProx mu0.01 diffc_psb SWA time-5``."""
+def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2",
+             split: str = "time") -> str:
+    """e.g. ``Flower FedProx mu0.01 diffc_psb SWA time-5`` or ``... SWA stage-5``."""
     strat = "FedAvg" if strategy == "fedavg" else f"FedProx mu{mu:g}"
-    return f"Flower {strat} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
+    return (f"Flower {strat} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}"
+            f"{split}-{n_clients}")
+
+
+def model_class(split: str):
+    """``ConvAE`` (all layers shared) for the time split, ``StageConvAE`` for the stage split."""
+    return StageConvAE if split == "stage" else ConvAE
 
 
 # --------------------------------------------------------------------------- client side
@@ -149,25 +189,70 @@ def _client_data(path: str) -> dict:
     return _CACHE[path]
 
 
+def _part(state: dict, keys) -> dict:
+    return {k: state[k] for k in keys}
+
+
 def make_client_app(cfg: dict) -> ClientApp:
-    """``cfg``: ``data_files`` (one path per partition id), ``threads``, ``device``."""
+    """``cfg``: ``data_files`` (one path per partition id), ``threads``, ``device``,
+    ``split``, ``seed``.
+
+    With the stage split a client's local layers (``local_keys``) never leave it:
+    they are kept in ``context.state`` between rounds (``local``), with their
+    running SWA sum (``local_swa``) from round ``swa-start`` on.
+    """
     app = ClientApp()
+    model_cls = model_class(cfg["split"])
 
     def setup(context: Context) -> tuple[int, dict]:
         torch.set_num_threads(cfg["threads"])
         pid = int(context.node_config["partition-id"])
         return pid, _client_data(cfg["data_files"][pid])
 
-    def model_from(arrays: ArrayRecord, n_features: int) -> ConvAE:
-        model = ConvAE(n_features=n_features, window=WINDOW)
-        model.load_state_dict(arrays.to_torch_state_dict())
+    def model_from(arrays: ArrayRecord, n_features: int, pid: int, context: Context,
+                   use_swa: bool = False) -> ConvAE:
+        """The server's shared weights + this client's own local layers (if any)."""
+        torch.manual_seed(client_seed(cfg["seed"], pid))  # first-round local layers
+        model = model_cls(n_features=n_features, window=WINDOW)
+        lk = local_keys(model)
+        state = model.state_dict()
+        state.update(arrays.to_torch_state_dict())
+        if lk and "local" in context.state:
+            if use_swa and "local_swa" in context.state:
+                n = float(context.state["local_swa_n"]["n"])
+                local = {k: (v / n).float() for k, v in
+                         context.state["local_swa"].to_torch_state_dict().items()}
+            else:
+                local = context.state["local"].to_torch_state_dict()
+            state.update(local)
+        model.load_state_dict(state)
         return model
+
+    def keep_local(model: ConvAE, context: Context, rnd: int, swa_start: int) -> None:
+        lk = local_keys(model)
+        if not lk:
+            return
+        local = {k: v.detach().cpu() for k, v in _part(model.state_dict(), lk).items()}
+        context.state["local"] = ArrayRecord(local)
+        if rnd >= swa_start:
+            add = {k: v.double() for k, v in local.items()}
+            if "local_swa" in context.state:
+                old = context.state["local_swa"].to_torch_state_dict()
+                add = {k: old[k] + add[k] for k in add}
+                n = int(context.state["local_swa_n"]["n"]) + 1
+            else:
+                n = 1
+            context.state["local_swa"] = ArrayRecord(add)
+            context.state["local_swa_n"] = ConfigRecord({"n": n})
+
+    def shared_record(model: ConvAE) -> ArrayRecord:
+        return ArrayRecord(_part(model.state_dict(), shared_keys(model)))
 
     @app.train()
     def train(msg: Message, context: Context) -> Message:
         pid, data = setup(context)
         conf = msg.content["config"]
-        model = model_from(msg.content["arrays"], data["train"].shape[1])
+        model = model_from(msg.content["arrays"], data["train"].shape[1], pid, context)
         mu = float(conf.get("proximal-mu", 0.0))  # sent by the FedProx strategy
         history = train_ae(model, data["train_w"], epochs=int(conf["local-epochs"]),
                            seed=client_seed(int(conf["seed"]), int(conf["server-round"])),
@@ -175,14 +260,14 @@ def make_client_app(cfg: dict) -> ClientApp:
         m = {"num-examples": len(data["train_w"]), "partition-id": pid,
              "train_loss": float(history[-1]["train_loss"]),
              "prox_term": float(history[-1].get("prox_term", 0.0))}
-        content = RecordDict({"arrays": ArrayRecord(model.state_dict()),
-                              "metrics": MetricRecord(m)})
+        keep_local(model, context, int(conf["server-round"]), int(conf["swa-start"]))
+        content = RecordDict({"arrays": shared_record(model), "metrics": MetricRecord(m)})
         return Message(content, reply_to=msg)
 
     @app.evaluate()
     def evaluate_(msg: Message, context: Context) -> Message:
         pid, data = setup(context)
-        model = model_from(msg.content["arrays"], data["train"].shape[1])
+        model = model_from(msg.content["arrays"], data["train"].shape[1], pid, context)
         loss = float(score_windows(model, data["val_w"][::10], device=cfg["device"]).mean())
         m = {"num-examples": len(data["val_w"]), "partition-id": pid, "eval_loss": loss}
         return Message(RecordDict({"metrics": MetricRecord(m)}), reply_to=msg)
@@ -193,7 +278,7 @@ def make_client_app(cfg: dict) -> ClientApp:
         pid, data = setup(context)
         conf = msg.content["config"]
         n_features = data["train"].shape[1]
-        model = model_from(msg.content["arrays"], n_features)
+        model = model_from(msg.content["arrays"], n_features, pid, context, use_swa=True)
         val_loss = float(score_windows(model, data["val_w"][::10], device=cfg["device"]).mean())
         val_err = np.full((len(data["val"]), n_features), np.nan)
         val_err[WINDOW - 1:] = sensor_errors(model, data["val_w"], device=cfg["device"])
@@ -284,7 +369,8 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
     @app.main()
     def main(grid: Grid, context: Context) -> None:
         torch.manual_seed(args.seed)
-        start = ArrayRecord(ConvAE(n_features=n_features, window=WINDOW).state_dict())
+        m0 = model_class(args.split)(n_features=n_features, window=WINDOW)
+        start = ArrayRecord(_part(m0.state_dict(), shared_keys(m0)))  # shared part only
         kw = {"min_train_nodes": n, "min_evaluate_nodes": n, "min_available_nodes": n,
               "run": run, "names": names}
         strategy = (LoggedFedProx(proximal_mu=args.mu, **kw) if args.strategy == "fedprox"
@@ -302,7 +388,8 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
 
         strategy.start(grid=grid, initial_arrays=start, num_rounds=args.rounds,
                        train_config=ConfigRecord({"local-epochs": args.local_epochs,
-                                                  "seed": args.seed}),
+                                                  "seed": args.seed,
+                                                  "swa-start": args.swa_start}),
                        evaluate_fn=keep_for_swa)
 
         final = {k: (v / swa["n"]).float() for k, v in swa["sum"].items()}
@@ -370,16 +457,59 @@ def report(ratios, clients, args, run, results) -> None:
                 "splits": by_split, "per_client": per_client})
 
 
+def report_stage(ratios, clients, d, args, run, results) -> None:
+    """Stage split: plant alarm = any stage above its own threshold.
+
+    Reported on the C1 / C2-C5 / whole-file periods of the 5-client time split
+    (same seconds as the time-split runs), plus each stage on its own.
+    """
+    labels = np.asarray(clients[0]["attack_labels"])
+    stage_pts = points_from_stages(ratios, clients)          # {stage: score / threshold}
+    plant = np.max(np.vstack(list(stage_pts.values())), axis=0)  # NaN where any stage is NaN
+    groups = np.empty(len(labels), dtype=object)
+    for k, (a, b) in enumerate(attack_bounds(d["attack_timestamps"], 5), start=1):
+        groups[a:b] = f"C{k}"
+    groups = groups.astype(str)
+    np.savez_compressed(run.dir / "scores.npz", plant=plant.astype(np.float32),
+                        labels=labels, periods=groups,
+                        **{f"stage_{k}": v.astype(np.float32) for k, v in stage_pts.items()})
+
+    per_stage = {}
+    for name, res in evaluate_stages(stage_pts, labels, 1.0).items():
+        m = {k: res[k] for k in ("raw_precision", "raw_recall", "raw_f1", "fpr",
+                                 "n_segments_detected", "n_false_alarms") if k in res}
+        per_stage[name] = m
+        run.log_metrics(args.rounds, scalars(m, f"test/{name}/"))
+        run.logger.info(f"{name} alone: recall {m['raw_recall']:.3f}  false alarms "
+                        f"{m['fpr']:.2%}  attacks {m['n_segments_detected']}")
+
+    by_split = {k: metrics(plant, labels, groups, v) for k, v in SPLITS.items()}
+    for k, m in by_split.items():
+        run.log_metrics(args.rounds, scalars(m, f"test/{k.split(' ')[0]}/"))
+        run.logger.info(f"plant, {k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
+                        f"attacks {m['attacks']}/{m['n_attacks']}")
+    plant_res = evaluate_any_alarm(stage_pts, labels, 1.0)
+    run.logger.info("alarms per stage (false alarms): " + ", ".join(
+        f"{k} {plant_res['stage_alarms'][k]} ({plant_res['stage_false_alarms'][k]})"
+        for k in stage_pts))
+    run.finish({**results, "pooled": plant_res, "splits": by_split, "per_stage": per_stage})
+
+
 # --------------------------------------------------------------------------- main
 
 def main():
     args = parse_args()
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
-    clients = split_clients(d, n_clients=args.clients)
+    if args.split == "stage":
+        clients = split_clients_by_stage(d)
+    else:
+        clients = split_clients(d, n_clients=args.clients)
     names = [c["name"] for c in clients]
-    name = run_name(args.strategy, args.mu, args.clients, args.diff_rule)
-    config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
+    name = run_name(args.strategy, args.mu, len(clients), args.diff_rule, args.split)
+    config = {"name": name, "model": model_class(args.split).__name__, "split": args.split,
+              "n_clients": len(clients), "client_names": names,
+              "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "diff_channels": [f for f in d["features"] if f.startswith(f"d{d['diff_lag']}_")],
               "rounds": args.rounds, "local_epochs": args.local_epochs,
@@ -404,9 +534,10 @@ def main():
         device = args.device or ("cuda" if args.client_gpus > 0 and torch.cuda.is_available()
                                  else "cpu")
         client_app = make_client_app({"data_files": files, "device": device,
-                                      "threads": max(1, int(args.client_cpus))})
+                                      "threads": max(1, int(args.client_cpus)),
+                                      "split": args.split, "seed": args.seed})
         out: dict = {}
-        server_app = make_server_app(args, run, names, int(d["train"].shape[1]), out)
+        server_app = make_server_app(args, run, names, int(clients[0]["train"].shape[1]), out)
         run_simulation(server_app=server_app, client_app=client_app,
                        num_supernodes=len(clients),
                        backend_config={"client_resources": {"num_cpus": args.client_cpus,
@@ -415,7 +546,10 @@ def main():
             raise RuntimeError("the Flower simulation ended without results; see the log above")
         if not args.keep_client_data:
             shutil.rmtree(data_dir, ignore_errors=True)
-        report(out["ratios"], clients, args, run, out["results"])
+        if args.split == "stage":
+            report_stage(out["ratios"], clients, d, args, run, out["results"])
+        else:
+            report(out["ratios"], clients, args, run, out["results"])
 
 
 if __name__ == "__main__":

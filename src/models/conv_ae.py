@@ -119,7 +119,9 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
     model) are kept, and ``prox_mu / 2 * ||w - w_start||^2`` is added to the
     loss, so local training cannot drift far from them. ``train_loss`` stays
     the plain MSE; the proximal term of the epoch is reported as ``prox_term``.
-    With ``prox_mu=0`` training is exactly the default.
+    With ``prox_mu=0`` training is exactly the default. Layers a model marks as
+    local (``local_prefixes``, e.g. ``StageConvAE``'s sensor layers) never go
+    to the server, so they are left out of the proximal term.
 
     ``on_epoch`` (optional) is called with each epoch's row right after it is
     added to the history, e.g. ``run.epoch_logger()`` from ``src.tracking``.
@@ -143,7 +145,13 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
         averaged = AveragedModel(model)
     if prox_mu < 0:
         raise ValueError("prox_mu must be >= 0")
-    w_start = [p.detach().clone() for p in model.parameters()] if prox_mu > 0 else None
+    if prox_mu > 0:
+        from .params import _is_local
+
+        prox_params = [p for name, p in model.named_parameters() if not _is_local(model, name)]
+        w_start = [p.detach().clone() for p in prox_params]
+    else:
+        prox_params, w_start = [], None
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     loss_fn = nn.MSELoss()
     n = len(train_windows)
@@ -160,7 +168,7 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
             opt.zero_grad()
             loss = loss_fn(model(x), x)
             if w_start is not None:
-                prox = sum(((p - p0) ** 2).sum() for p, p0 in zip(model.parameters(), w_start))
+                prox = sum(((p - p0) ** 2).sum() for p, p0 in zip(prox_params, w_start))
                 prox_total += prox.item() * len(idx)
                 (loss + prox_mu / 2 * prox).backward()
             else:
