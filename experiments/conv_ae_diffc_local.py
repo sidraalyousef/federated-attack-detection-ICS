@@ -12,9 +12,19 @@ same as there except training:
   own functions (``load_data``, ``stream_client``), so the two runs differ only in
   where the weights come from.
 
+``--split stage``: the stage-split baseline for the stage runs of
+``experiments.conv_ae_diffc_flower_fedprox``. Clients are the plant stages S1, S2, S3,
+S4, S5+6 (``split_clients_by_stage``): each trains a ConvAE on only its own channels
+over the whole training period, nothing is shared (the same network as
+``StageConvAE``, whose local/shared split doesn't matter when nothing is averaged).
+Every stage streams the whole attack file and the plant raises an alarm when any
+stage is above its own threshold, scored on the same C1 / C2-C5 periods as the time
+split (same scoring as ``report_stage`` in the Flower stage script).
+
 Run from the repo root:
 
     python -m experiments.conv_ae_diffc_local --epochs 2 --no-register   # quick check
+    python -m experiments.conv_ae_diffc_local --split stage --seed 0     # stage split
     python -m experiments.conv_ae_diffc_local --seed 0                   # full run
     python -m experiments.conv_ae_diffc_local --seed 0 --diff-rule D1    # name-free channels
 """
@@ -28,7 +38,12 @@ import torch
 
 from experiments.conv_ae_diffc_fedavg import load_data, stream_client
 from experiments.conv_ae_winners import SPLITS, metrics
-from src.data_loaders.clients import points_from_clients, split_clients
+from src.data_loaders.clients import (
+    attack_bounds,
+    points_from_clients,
+    split_clients,
+    split_clients_by_stage,
+)
 from src.data_loaders.preprocessing import (
     EVAL_STRIDE,
     TRAIN_STRIDE,
@@ -37,6 +52,7 @@ from src.data_loaders.preprocessing import (
 )
 from src.eval import evaluate
 from src.eval.federated import pooled_evaluate
+from src.eval.vertical import evaluate_any_alarm, evaluate_stages, points_from_stages
 from src.federated.fedavg import client_seed
 from src.models import ConvAE, score_windows, train_ae
 from src.tracking import scalars, start_run
@@ -47,7 +63,10 @@ EXPERIMENT = "conv_ae_diffc_local"
 def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--raw-dir", default="data/raw/swat")
-    p.add_argument("--clients", type=int, default=5, choices=(3, 5))
+    p.add_argument("--split", choices=["time", "stage"], default="time",
+                   help="time: clients C1-C5 by time; stage: clients S1-S5+6 by plant stage")
+    p.add_argument("--clients", type=int, default=5, choices=(3, 5),
+                   help="time split only")
     p.add_argument("--epochs", type=int, default=20,
                    help="epochs per client (20 = FedAvg's 20 rounds x 1 local epoch)")
     p.add_argument("--no-finetune", action="store_true", help="no online fine-tuning")
@@ -63,8 +82,8 @@ def parse_args():
     return a
 
 
-def run_name(n_clients: int, rule: str = "S2") -> str:
-    return f"Local-only diffc_psb SWA {'' if rule == 'S2' else rule + ' '}time-{n_clients}"
+def run_name(n_clients: int, rule: str = "S2", split: str = "time") -> str:
+    return f"Local-only diffc_psb SWA {'' if rule == 'S2' else rule + ' '}{split}-{n_clients}"
 
 
 def train_local(client, args, run) -> ConvAE:
@@ -116,13 +135,58 @@ def report(clients, ratios, n_clients: int, step: int, run) -> dict:
             "splits": by_split, "per_client": per_client}
 
 
+def report_stage(ratios, clients, d, step: int, run) -> dict:
+    """Stage split: plant alarm = any stage above its own threshold.
+
+    Same scoring as ``report_stage`` in ``experiments.conv_ae_diffc_flower_fedprox``
+    (copied here so this script doesn't need Flower's simulation extra): the
+    plant score on the C1 / C2-C5 / whole-file periods of the 5-client time
+    split, plus each stage on its own. Saves ``scores.npz``, returns the results.
+    """
+    labels = np.asarray(clients[0]["attack_labels"])
+    stage_pts = points_from_stages(ratios, clients)              # {stage: score / threshold}
+    plant = np.max(np.vstack(list(stage_pts.values())), axis=0)  # NaN where any stage is NaN
+    groups = np.empty(len(labels), dtype=object)
+    for k, (a, b) in enumerate(attack_bounds(d["attack_timestamps"], 5), start=1):
+        groups[a:b] = f"C{k}"
+    groups = groups.astype(str)
+    np.savez_compressed(run.dir / "scores.npz", plant=plant.astype(np.float32),
+                        labels=labels, periods=groups,
+                        **{f"stage_{k}": v.astype(np.float32) for k, v in stage_pts.items()})
+
+    per_stage = {}
+    for name, res in evaluate_stages(stage_pts, labels, 1.0).items():
+        m = {k: res[k] for k in ("raw_precision", "raw_recall", "raw_f1", "fpr",
+                                 "n_segments_detected", "n_false_alarms") if k in res}
+        per_stage[name] = m
+        run.log_metrics(step, scalars(m, f"test/{name}/"))
+        run.logger.info(f"{name} alone: recall {m['raw_recall']:.3f}  false alarms "
+                        f"{m['fpr']:.2%}  attacks {m['n_segments_detected']}")
+
+    by_split = {k: metrics(plant, labels, groups, v) for k, v in SPLITS.items()}
+    for k, m in by_split.items():
+        run.log_metrics(step, scalars(m, f"test/{k.split(' ')[0]}/"))
+        run.logger.info(f"plant, {k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
+                        f"attacks {m['attacks']}/{m['n_attacks']}")
+    plant_res = evaluate_any_alarm(stage_pts, labels, 1.0)
+    run.logger.info("alarms per stage (false alarms): " + ", ".join(
+        f"{k} {plant_res['stage_alarms'][k]} ({plant_res['stage_false_alarms'][k]})"
+        for k in stage_pts))
+    return {"pooled": plant_res, "splits": by_split, "per_stage": per_stage}
+
+
 def main():
     args = parse_args()
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
-    clients = split_clients(d, n_clients=args.clients)
-    name = run_name(args.clients, args.diff_rule)
-    config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
+    if args.split == "stage":
+        clients = split_clients_by_stage(d)
+    else:
+        clients = split_clients(d, n_clients=args.clients)
+    name = run_name(len(clients), args.diff_rule, args.split)
+    config = {"name": name, "model": "ConvAE", "split": args.split, "n_clients": len(clients),
+              "client_names": [c["name"] for c in clients],
+              "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "epochs": args.epochs, "swa": "per client, second half of the epochs",
               "finetune": not args.no_finetune, "alarm_rule": "psb, fitted per client",
@@ -134,7 +198,10 @@ def main():
         for c in clients:
             model = train_local(c, args, run)
             ratios.append(stream_client(model.state_dict(), c, args, run))
-        run.finish(report(clients, ratios, args.clients, args.epochs, run))
+        if args.split == "stage":
+            run.finish(report_stage(ratios, clients, d, args.epochs, run))
+        else:
+            run.finish(report(clients, ratios, args.clients, args.epochs, run))
 
 
 if __name__ == "__main__":
