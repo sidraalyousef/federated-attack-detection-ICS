@@ -51,6 +51,7 @@ Run from the repo root:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -237,6 +238,10 @@ def main():
     args = parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
+        omp = os.environ.get("OMP_NUM_THREADS")
+        if omp != str(args.threads):
+            print(f"WARNING: OMP_NUM_THREADS={omp}, --threads {args.threads}: set both to the "
+                  "same value for reproducible numbers", flush=True)
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     if args.split == "stage":
@@ -252,7 +257,7 @@ def main():
               "epochs": args.epochs,
               "swa": "second half of the epochs" + ("" if args.centralized else ", per client"),
               "finetune": not args.no_finetune,
-              "alarm_rule": "psb, fitted per client on its own validation slice",
+              "alarm_rule": "psb, fitted per client on its own validation data",
               "threshold_percentile": args.q,
               "strategy": "centralized, streamed per client like FedAvg" if args.centralized
               else "local-only", "seed": args.seed, "device": args.device,

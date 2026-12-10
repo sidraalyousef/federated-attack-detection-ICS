@@ -41,6 +41,7 @@ clients train at the same time (lower RAM use with a higher value).
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -215,6 +216,10 @@ def main():
     args = parse_args()
     if args.threads:
         torch.set_num_threads(args.threads)
+        omp = os.environ.get("OMP_NUM_THREADS")
+        if omp != str(args.threads):
+            print(f"WARNING: OMP_NUM_THREADS={omp}, --threads {args.threads}: set both to the "
+                  "same value for reproducible numbers", flush=True)
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     clients = split_clients(d, n_clients=args.clients)
