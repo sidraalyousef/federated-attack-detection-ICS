@@ -28,6 +28,13 @@ for N more epochs on its own normal training windows before streaming (personali
 FedAvg). Only the client's own normal data is used; the run logs each client's
 validation loss of the global and the personalised model.
 
+``--global-weights PATH``: skip FedAvg and start from a finished run's
+``global_swa.pt`` (same seed), so several ``--personalize-epochs`` values can be
+compared on one FedAvg model without training it again. No Ray needed then.
+
+    python -m experiments.conv_ae_diffc_flower --seed 0 --personalize-epochs 1 \
+        --global-weights experiments/conv_ae_diffc_flower/outputs/<run>/global_swa.pt
+
 ``--cpus-per-client`` sets how many CPUs Ray gives each client, so how many
 clients train at the same time (lower RAM use with a higher value).
 """
@@ -62,6 +69,8 @@ def parse_args():
     p.add_argument("--personalize-epochs", type=int, default=0,
                    help="after FedAvg, each client trains the global model this many epochs "
                         "on its own normal train windows before streaming (0 = off)")
+    p.add_argument("--global-weights", type=Path, default=None,
+                   help="skip FedAvg: load this global_swa.pt from an earlier run (same seed)")
     p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"])
     p.add_argument("--cpus-per-client", type=int, default=2,
                    help="CPUs Ray reserves for each client (and torch threads per client)")
@@ -213,13 +222,19 @@ def main():
               "finetune": not args.no_finetune, "alarm_rule": "psb, fitted per client",
               "strategy": "FedAvg", "runner": "flower-simulation (ray)",
               "personalize_epochs": args.personalize_epochs,
+              "global_weights": str(args.global_weights) if args.global_weights else None,
               "cpus_per_client": args.cpus_per_client, "seed": args.seed,
               "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
-        final, history = train_flower(clients, args, run)
         model = ConvAE(n_features=d["train"].shape[1], window=WINDOW)
-        set_parameters(model, final)
+        if args.global_weights:
+            model.load_state_dict(torch.load(args.global_weights, map_location="cpu"))
+            history = None
+            run.logger.info(f"FedAvg skipped: global weights from {args.global_weights}")
+        else:
+            final, history = train_flower(clients, args, run)
+            set_parameters(model, final)
         torch.save(model.state_dict(), run.dir / "global_swa.pt")
         ratios, client_val = [], {}
         for c in clients:

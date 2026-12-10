@@ -21,12 +21,28 @@ Every stage streams the whole attack file and the plant raises an alarm when any
 stage is above its own threshold, scored on the same C1 / C2-C5 periods as the time
 split (same scoring as ``report_stage`` in the Flower stage script).
 
+``--sidak`` (stage split): each stage's threshold is set at the validation
+percentile 100 * 0.99 ** (1 / n_stages) (99.8 for 5 stages) instead of 99, so that 5
+independent stages together raise about 1% false alarms on normal data (Sidak
+correction), the same target as the single p99 threshold of the time split. The
+stages are not independent, so the real plant rate on validation is at most 1%.
+
+``--centralized`` (time split): the centralized diffc_psb + SWA model (one model on
+all training windows, trained exactly as in ``experiments.conv_ae_winners``), but
+streamed like the federated clients: each client's period starts again from the
+trained weights, with no fine-tuning or rolling-median history carried over from
+the period before. Threshold and replay use the full validation / training data, as
+in ``conv_ae_winners``, so the only change from its results is that restart. This
+makes the centralized reference comparable with FedAvg and local-only.
+
 Run from the repo root:
 
     python -m experiments.conv_ae_diffc_local --epochs 2 --no-register   # quick check
     python -m experiments.conv_ae_diffc_local --split stage --seed 0     # stage split
     python -m experiments.conv_ae_diffc_local --seed 0                   # full run
     python -m experiments.conv_ae_diffc_local --seed 0 --diff-rule D1    # name-free channels
+    python -m experiments.conv_ae_diffc_local --split stage --sidak --seed 0
+    python -m experiments.conv_ae_diffc_local --centralized --seed 0
 """
 from __future__ import annotations
 
@@ -70,6 +86,11 @@ def parse_args():
     p.add_argument("--epochs", type=int, default=20,
                    help="epochs per client (20 = FedAvg's 20 rounds x 1 local epoch)")
     p.add_argument("--no-finetune", action="store_true", help="no online fine-tuning")
+    p.add_argument("--centralized", action="store_true",
+                   help="time split: one centralized model, each client's period streamed "
+                        "from a fresh start (comparable with FedAvg / local-only)")
+    p.add_argument("--sidak", action="store_true",
+                   help="stage split: per-stage threshold percentile 100*0.99**(1/n_stages)")
     p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"],
                    help="difference channels, as in conv_ae_diffc_fedavg")
     p.add_argument("--seed", type=int, default=0)
@@ -79,11 +100,18 @@ def parse_args():
     a = p.parse_args()
     if a.epochs < 2:
         p.error("--epochs must be at least 2 (SWA needs a second half)")
+    if a.centralized and a.split != "time":
+        p.error("--centralized is for the time split")
+    if a.sidak and a.split != "stage":
+        p.error("--sidak is for the stage split")
     return a
 
 
-def run_name(n_clients: int, rule: str = "S2", split: str = "time") -> str:
-    return f"Local-only diffc_psb SWA {'' if rule == 'S2' else rule + ' '}{split}-{n_clients}"
+def run_name(n_clients: int, rule: str = "S2", split: str = "time",
+             centralized: bool = False, sidak: bool = False) -> str:
+    who = "Centralized cold-start" if centralized else "Local-only"
+    return (f"{who} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}{split}-{n_clients}"
+            + (" sidak" if sidak else ""))
 
 
 def train_local(client, args, run) -> ConvAE:
@@ -99,6 +127,20 @@ def train_local(client, args, run) -> ConvAE:
     run.log_metrics(args.epochs, {f"local/train_loss/{client['name']}": history[-1]["train_loss"],
                                   f"local/val_loss/{client['name']}": val})
     run.logger.info(f"{client['name']}  train {history[-1]['train_loss']:.6f}  val {val:.6f}")
+    return model
+
+
+def train_central(d, args, run) -> ConvAE:
+    """The centralized model, trained as ``get_model`` in ``experiments.conv_ae_winners``."""
+    torch.manual_seed(args.seed)
+    model = ConvAE(n_features=d["train"].shape[1], window=WINDOW)
+    history = train_ae(model, make_windows(d["train"], WINDOW, TRAIN_STRIDE), epochs=args.epochs,
+                       weight_avg="swa", seed=args.seed, device=args.device, verbose=False)
+    val = float(score_windows(model, make_windows(d["val"], WINDOW, EVAL_STRIDE)[::10],
+                              device=args.device).mean())
+    run.log_metrics(args.epochs, {"central/train_loss": history[-1]["train_loss"],
+                                  "central/val_loss": val})
+    run.logger.info(f"centralized  train {history[-1]['train_loss']:.6f}  val {val:.6f}")
     return model
 
 
@@ -183,21 +225,30 @@ def main():
         clients = split_clients_by_stage(d)
     else:
         clients = split_clients(d, n_clients=args.clients)
-    name = run_name(len(clients), args.diff_rule, args.split)
+    args.q = 100 * 0.99 ** (1 / len(clients)) if args.sidak else 99.0
+    name = run_name(len(clients), args.diff_rule, args.split, args.centralized, args.sidak)
     config = {"name": name, "model": "ConvAE", "split": args.split, "n_clients": len(clients),
               "client_names": [c["name"] for c in clients],
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "epochs": args.epochs, "swa": "per client, second half of the epochs",
               "finetune": not args.no_finetune, "alarm_rule": "psb, fitted per client",
-              "strategy": "local-only", "seed": args.seed, "device": args.device,
+              "threshold_percentile": args.q,
+              "strategy": "centralized, fresh start per client" if args.centralized
+              else "local-only", "seed": args.seed, "device": args.device,
               "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
         ratios = []
-        for c in clients:
-            model = train_local(c, args, run)
-            ratios.append(stream_client(model.state_dict(), c, args, run))
+        if args.centralized:
+            state = train_central(d, args, run).state_dict()
+            for c in clients:  # full val / train for threshold and replay, as conv_ae_winners
+                ratios.append(stream_client(state, dict(c, train=d["train"], val=d["val"]),
+                                            args, run))
+        else:
+            for c in clients:
+                model = train_local(c, args, run)
+                ratios.append(stream_client(model.state_dict(), c, args, run))
         if args.split == "stage":
             run.finish(report_stage(ratios, clients, d, args.epochs, run))
         else:

@@ -198,7 +198,7 @@ def stream_client(global_state, client, args, run):
     out = stream_scores(model, [client["attack"]], val_err,
                         train_windows=make_windows(client["train"], WINDOW, TRAIN_STRIDE),
                         finetune=not args.no_finetune, seed=args.seed, device=args.device,
-                        verbose=False, on_update=on_update)
+                        verbose=False, on_update=on_update, q=getattr(args, "q", 99.0))
     torch.save(model.state_dict(), run.dir / f"{name}_after_stream.pt")
     return ratio_to_threshold(out["scores"][0], out["thresholds"][0])
 
