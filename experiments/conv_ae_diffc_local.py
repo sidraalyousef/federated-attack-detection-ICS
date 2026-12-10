@@ -28,12 +28,16 @@ correction), the same target as the single p99 threshold of the time split. The
 stages are not independent, so the real plant rate on validation is at most 1%.
 
 ``--centralized`` (time split): the centralized diffc_psb + SWA model (one model on
-all training windows, trained exactly as in ``experiments.conv_ae_winners``), but
-streamed like the federated clients: each client's period starts again from the
-trained weights, with no fine-tuning or rolling-median history carried over from
-the period before. Threshold and replay use the full validation / training data, as
-in ``conv_ae_winners``, so the only change from its results is that restart. This
-makes the centralized reference comparable with FedAvg and local-only.
+all training windows, trained exactly as in ``experiments.conv_ae_winners``), streamed
+exactly like the FedAvg clients: each client starts again from the trained weights,
+with its own validation slice (rolling-median start, bars, threshold) and its own
+training windows for replay. So the only difference from FedAvg (``--personalize-epochs
+0``) is how the starting weights were trained. (Runs named "Centralized cold-start"
+in the registry used the full 19.7 h validation set per client instead, which delays
+the rolling median by about 12 h: not comparable with FedAvg.)
+
+``--threads`` (default 3, as ``conv_ae_winners``) fixes torch's CPU threads, so
+repeated runs give the same numbers on one machine.
 
 Run from the repo root:
 
@@ -94,6 +98,7 @@ def parse_args():
     p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"],
                    help="difference channels, as in conv_ae_diffc_fedavg")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--threads", type=int, default=3, help="torch CPU threads (0 = torch default)")
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
@@ -109,7 +114,7 @@ def parse_args():
 
 def run_name(n_clients: int, rule: str = "S2", split: str = "time",
              centralized: bool = False, sidak: bool = False) -> str:
-    who = "Centralized cold-start" if centralized else "Local-only"
+    who = "Centralized client-val" if centralized else "Local-only"
     return (f"{who} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}{split}-{n_clients}"
             + (" sidak" if sidak else ""))
 
@@ -202,7 +207,7 @@ def report_stage(ratios, clients, d, step: int, run) -> dict:
                                  "n_segments_detected", "n_false_alarms") if k in res}
         per_stage[name] = m
         run.log_metrics(step, scalars(m, f"test/{name}/"))
-        run.logger.info(f"{name} alone: recall {m['raw_recall']:.3f}  false alarms "
+        run.logger.info(f"{name} alone, whole file: recall {m['raw_recall']:.3f}  false alarms "
                         f"{m['fpr']:.2%}  attacks {m['n_segments_detected']}")
 
     by_split = {k: metrics(plant, labels, groups, v) for k, v in SPLITS.items()}
@@ -210,15 +215,28 @@ def report_stage(ratios, clients, d, step: int, run) -> dict:
         run.log_metrics(step, scalars(m, f"test/{k.split(' ')[0]}/"))
         run.logger.info(f"plant, {k}: raw F1 {m['raw_f1']:.3f}  false alarms {m['fpr']:.2%}  "
                         f"attacks {m['attacks']}/{m['n_attacks']}")
+    test = np.isin(groups, SPLITS["C2-C5 (test)"])            # the same stages on C2-C5 only
+    per_stage_test = {}
+    for name, res in evaluate_stages({k: v[test] for k, v in stage_pts.items()},
+                                     labels[test], 1.0).items():
+        m = {k: res[k] for k in ("raw_precision", "raw_recall", "raw_f1", "fpr",
+                                 "n_segments_detected", "n_false_alarms") if k in res}
+        per_stage_test[name] = m
+        run.log_metrics(step, scalars(m, f"test/C2-C5/{name}/"))
+        run.logger.info(f"{name} alone, C2-C5: recall {m['raw_recall']:.3f}  false alarms "
+                        f"{m['fpr']:.2%}  attacks {m['n_segments_detected']}")
     plant_res = evaluate_any_alarm(stage_pts, labels, 1.0)
     run.logger.info("alarms per stage (false alarms): " + ", ".join(
         f"{k} {plant_res['stage_alarms'][k]} ({plant_res['stage_false_alarms'][k]})"
         for k in stage_pts))
-    return {"pooled": plant_res, "splits": by_split, "per_stage": per_stage}
+    return {"pooled": plant_res, "splits": by_split, "per_stage": per_stage,
+            "per_stage_C2-C5": per_stage_test}
 
 
 def main():
     args = parse_args()
+    if args.threads:
+        torch.set_num_threads(args.threads)
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     if args.split == "stage":
@@ -231,20 +249,21 @@ def main():
               "client_names": [c["name"] for c in clients],
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
-              "epochs": args.epochs, "swa": "per client, second half of the epochs",
-              "finetune": not args.no_finetune, "alarm_rule": "psb, fitted per client",
+              "epochs": args.epochs,
+              "swa": "second half of the epochs" + ("" if args.centralized else ", per client"),
+              "finetune": not args.no_finetune,
+              "alarm_rule": "psb, fitted per client on its own validation slice",
               "threshold_percentile": args.q,
-              "strategy": "centralized, fresh start per client" if args.centralized
+              "strategy": "centralized, streamed per client like FedAvg" if args.centralized
               else "local-only", "seed": args.seed, "device": args.device,
-              "data": args.raw_dir}
+              "threads": torch.get_num_threads(), "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
         ratios = []
         if args.centralized:
             state = train_central(d, args, run).state_dict()
-            for c in clients:  # full val / train for threshold and replay, as conv_ae_winners
-                ratios.append(stream_client(state, dict(c, train=d["train"], val=d["val"]),
-                                            args, run))
+            for c in clients:  # each client's own val / train, as in FedAvg
+                ratios.append(stream_client(state, c, args, run))
         else:
             for c in clients:
                 model = train_local(c, args, run)

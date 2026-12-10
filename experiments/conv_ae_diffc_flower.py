@@ -75,6 +75,8 @@ def parse_args():
     p.add_argument("--cpus-per-client", type=int, default=2,
                    help="CPUs Ray reserves for each client (and torch threads per client)")
     p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--threads", type=int, default=3,
+                   help="torch CPU threads for personalisation and streaming (0 = torch default)")
     p.add_argument("--device", default="cpu", help="device for the per-client streaming step")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
@@ -211,6 +213,8 @@ def personalize(global_model, client, args, run):
 
 def main():
     args = parse_args()
+    if args.threads:
+        torch.set_num_threads(args.threads)
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     clients = split_clients(d, n_clients=args.clients)
@@ -224,6 +228,7 @@ def main():
               "personalize_epochs": args.personalize_epochs,
               "global_weights": str(args.global_weights) if args.global_weights else None,
               "cpus_per_client": args.cpus_per_client, "seed": args.seed,
+              "threads": torch.get_num_threads(),
               "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
