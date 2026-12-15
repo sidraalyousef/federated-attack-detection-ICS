@@ -29,6 +29,7 @@ Per-client results (federated): `evaluate_groups(scores, labels, client_ids, thr
 2. **Threshold:** `threshold_from_normal` on a held-out slice of normal training data, with the same rule (default: 99th percentile) for every model. `best_f1_threshold` uses test labels. It is an oracle upper bound and must be labelled as one.
 3. **Window alignment:** `mode="last"` by default. Labels are never windowed: keep the original per-timestep labels, and let `evaluate` drop the NaN warm-up points. **Score validation and test windows with stride 1** (`EVAL_STRIDE` in `src/data_loaders/preprocessing.py`). Training windows can use stride 10, but with `mode="last"` a stride of 10 leaves 90% of the seconds without a score, and `window_scores_to_points` warns about it.
 4. **Sanity check:** every results table includes a `random_scores` row. A model that doesn't clearly beat it on `raw_f1` and `pak_auc_f1` isn't detecting anything.
+5. **Accuracy is an extra, not the headline.** `raw_accuracy` can go in a table, but with rare attacks it is dominated by the normal points: a model that never raises an alarm still scores about 1 minus the attack share. Always show it next to raw F1, never instead of it.
 
 PA%K follows Kim et al., AAAI-22: a segment is filled in when more than K% of its points are flagged. K=0 is PA and K=100 is raw. The default sweep is K = 0, 10, …, 100, and the reported number is the area under that sweep.
 
@@ -57,7 +58,7 @@ Rules for federated tables:
 3. **Per-client mean vs pooled.** The per-client mean treats clients equally, while `pooled_evaluate` weighs clients by their number of attack points. Say which one a table shows. With per-client thresholds, `pooled_evaluate` scores each client's margin over its own threshold.
 4. **Windows are built inside each client**, after the split, so no window crosses a client boundary. Split between attacks so each client holds whole attacks. `pooled_evaluate` warns if an attack touches a client boundary.
 
-`evaluate` also returns `n_false_alarms` and `fpr` (false alarms divided by the number of normal timesteps).
+`evaluate` also returns `raw_accuracy` / `pa_accuracy`, `n_false_alarms` and `fpr` (false alarms divided by the number of normal timesteps).
 
 Tests: `python -m pytest tests -q`
 

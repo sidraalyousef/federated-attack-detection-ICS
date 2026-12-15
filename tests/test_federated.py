@@ -124,3 +124,11 @@ def test_pooled_no_warning_when_attacks_are_inside_clients(recwarn):
 def test_pooled_all_nan_raises():
     with pytest.raises(ValueError):
         pooled_evaluate([np.nan, np.nan], [0, 1], ["a", "a"], 0.5)
+
+
+def test_accuracy_in_client_table_and_nan_without_attacks():
+    scores, labels, groups = _results()
+    table = client_table(evaluate_groups(scores, labels, groups, 0.5))
+    assert table.loc["a", "raw_accuracy"] == pytest.approx(1.0)
+    assert np.isnan(table.loc["c", "raw_accuracy"])  # like the other detection metrics
+    assert table.loc["c", "fpr"] == pytest.approx(2 / 14)  # = 1 - accuracy there
