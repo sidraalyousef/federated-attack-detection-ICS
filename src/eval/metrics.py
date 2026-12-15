@@ -78,13 +78,20 @@ class PRF:
     tp: int
     fp: int
     fn: int
+    tn: int = 0
+    accuracy: float = 0.0
 
     def as_dict(self) -> dict:
         return asdict(self)
 
 
 def prf(preds: Sequence[int], labels: Sequence[int]) -> PRF:
-    """Point-wise precision / recall / F1 (0.0 where undefined)."""
+    """Point-wise precision / recall / F1 / accuracy (0.0 where undefined).
+
+    Accuracy is (TP + TN) / all points. With rare attacks it is dominated by
+    the normal points: a model that never raises an alarm scores about
+    ``1 - attack share``. Report it next to F1, never instead of it.
+    """
     p = _as_binary(preds, "preds")
     y = _as_binary(labels, "labels")
     if p.shape != y.shape:
@@ -92,10 +99,12 @@ def prf(preds: Sequence[int], labels: Sequence[int]) -> PRF:
     tp = int(np.sum((p == 1) & (y == 1)))
     fp = int(np.sum((p == 1) & (y == 0)))
     fn = int(np.sum((p == 0) & (y == 1)))
+    tn = int(p.size) - tp - fp - fn
+    accuracy = (tp + tn) / p.size if p.size else 0.0
     precision = tp / (tp + fp) if tp + fp else 0.0
     recall = tp / (tp + fn) if tp + fn else 0.0
     f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
-    return PRF(precision, recall, f1, tp, fp, fn)
+    return PRF(precision, recall, f1, tp, fp, fn, tn, accuracy)
 
 
 # --------------------------------------------------------------------------- 
@@ -360,13 +369,17 @@ def evaluate(
     Returns a flat dict, convenient for building result tables
     (plus etapr_precision, etapr_recall, etapr_f1, etapr_detected_attacks
     when ``include_etapr`` is True):
-        raw_precision, raw_recall, raw_f1,
-        pa_precision,  pa_recall,  pa_f1,
+        raw_precision, raw_recall, raw_f1, raw_accuracy,
+        pa_precision,  pa_recall,  pa_f1,  pa_accuracy,
         pak_auc_f1, pak_f1 (dict K -> F1),
         auroc, auprc (threshold-free; NaN if only one class present),
         threshold, n_points, n_attack_points, n_segments, n_segments_detected,
         n_false_alarms (normal timesteps flagged), fpr (false-alarm rate on
         normal timesteps; NaN if there are none)
+
+    Accuracy counts correct decisions over all timesteps, so it is dominated by
+    the normal points when attacks are rare. Report it as an extra, not as the
+    headline; raw F1 stays the headline number.
 
     Note: on a test set with no attacks every F1 is 0 and AUROC/AUPRC are NaN,
     whatever the model does. Judge such a set by ``n_false_alarms`` / ``fpr``.
@@ -388,9 +401,11 @@ def evaluate(
         "raw_precision": raw.precision,
         "raw_recall": raw.recall,
         "raw_f1": raw.f1,
+        "raw_accuracy": raw.accuracy,
         "pa_precision": pa.precision,
         "pa_recall": pa.recall,
         "pa_f1": pa.f1,
+        "pa_accuracy": pa.accuracy,
         "pak_auc_f1": pak_auc(curve, "f1"),
         "pak_f1": {k: v.f1 for k, v in curve.items()},
         "auroc": float(roc_auc_score(y, s)) if both_classes else float("nan"),

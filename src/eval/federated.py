@@ -45,6 +45,7 @@ from .metrics import evaluate
 
 DEFAULT_TABLE_METRICS: tuple[str, ...] = (
     "raw_f1",
+    "raw_accuracy",
     "pa_f1",
     "pak_auc_f1",
     "etapr_f1",

@@ -215,3 +215,32 @@ def test_window_scores_last_mode_warns_for_stride_above_one():
         _w.simplefilter("always")
         window_scores_to_points(np.zeros(5), n_points=50, window_size=10, stride=10)
     assert any("stride=1" in str(c.message) for c in caught)
+
+
+# ----------------------------- accuracy ------------------------------------ #
+def test_prf_accuracy_counts_true_negatives():
+    preds = np.zeros_like(LABELS)
+    preds[4] = 1  # 1 TP
+    preds[0] = 1  # 1 FP
+    r = prf(preds, LABELS)
+    assert (r.tp, r.fp, r.fn, r.tn) == (1, 1, 5, 7)
+    assert r.accuracy == pytest.approx((1 + 7) / 14)
+    assert prf(LABELS, LABELS).accuracy == 1.0
+    assert prf([], []).accuracy == 0.0
+
+
+def test_accuracy_is_high_for_a_model_that_never_alarms():
+    # Why accuracy is not the headline: 8 of 14 points are normal.
+    none = prf(np.zeros_like(LABELS), LABELS)
+    assert none.accuracy == pytest.approx(8 / 14)
+    assert none.f1 == 0.0
+
+
+def test_evaluate_reports_raw_and_pa_accuracy():
+    scores = np.zeros(len(LABELS))
+    scores[4] = 1.0  # one hit in the first attack
+    res = evaluate(scores, LABELS, threshold=0.5, include_etapr=False)
+    assert res["raw_accuracy"] == pytest.approx((1 + 8) / 14)  # TP=1, TN=8
+    # PA fills the whole first attack (4 points): TP=4, TN=8
+    assert res["pa_accuracy"] == pytest.approx((4 + 8) / 14)
+    assert res["pa_accuracy"] >= res["raw_accuracy"]
