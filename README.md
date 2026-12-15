@@ -47,22 +47,12 @@ related-work framing this project builds on.
 │   │   └── hai/
 │   └── processed/                    # cleaned/windowed data (NOT committed)
 ├── notebooks/                        # exploratory analysis, per-dataset EDA
-│   ├── 01_swat_eda.ipynb             # exploratory analysis of SWaT
-│   └── 02_swat_preprocessing.ipynb   # visual check of the preprocessing output
 ├── src/
-│   ├── __init__.py       
 │   ├── models/                       # LSTM, conv- and linear-autoencoder model definitions
 │   ├── federated/                    # client/server logic, aggregation strategies
 │   ├── data_loaders/                 # dataset loading, preprocessing, windowing
-│   │   ├── preprocessing.py          # load, drop constant sensors, scale, window
-│   │   └── PREPROCESSING.md          # how to run it
 │   └── eval/                         # metrics (including PA / PA%K scoring per evaluation-rigor lit)
-│       ├── __init__.py   
-│       ├── metrics.py   
-│       └── README.md    
 ├── tests/                            # unit tests, mirrors src/
-│   ├── __init__.py       
-│   └── test_metrics.py  
 ├── experiments/                      # run configs, scripts, results tracking
 │   └── CONV_AE.md                    # the two ConvAE models we use, and how to run them
 ├── docs/                             # proposal, literature review, progress reports
