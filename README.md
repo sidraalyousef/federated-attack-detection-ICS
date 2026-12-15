@@ -1,10 +1,10 @@
 # Federated Attack Detection on Industrial Control Systems (ICS)
 
 Graduation project (ENS491/492) — federated learning for cyberattack / anomaly detection on
-industrial control system infrastructure, using the **SWaT**, **WADI**, and **HAI** testbed
+industrial control system infrastructure, using the **SWaT** and **HAI** testbed
 datasets.
 
-**Team:** Sedra Alyousef (Sid), Salma Tubail, Fowzi Hindi
+**Team:** Sedra Alyousef (preferred name: Sid), Salma Tubail, Fowzi Hindi
 
 ## Project overview
 
