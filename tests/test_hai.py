@@ -99,3 +99,19 @@ def test_differences_reset_at_segment_start(raw_dir):
     diff = d["train"][:, 2]
     start2 = int(np.flatnonzero(d["train_segments"] == 2)[0])
     assert diff[start2] == 0 and diff[start2 + 1] == 0 and diff[start2 + 2] > 0
+
+
+def test_constant_in_train_is_dropped_even_if_test_varies(tmp_path):
+    train = pd.concat([_frame("2022-08-01", 200, 1), _frame("2022-08-05", 100, 2)])
+    train["E"] = 0.0                                   # never changes in normal data
+    train.to_csv(tmp_path / "train.csv", index=False)
+    y = np.zeros(80, int); y[40:50] = 1
+    t1 = _frame("2022-08-03", 80, label=y)
+    t1["E"] = np.where(y == 1, 1.0, 0.0)               # changes only during the attack
+    t1.to_csv(tmp_path / "test1.csv", index=False)
+    t2 = _frame("2022-08-07", 60, label=np.zeros(60, int))
+    t2["E"] = 0.0
+    t2.to_csv(tmp_path / "test2.csv", index=False)
+    d = prepare_hai(tmp_path, val_frac=0.2)
+    assert "E" in d["dropped"] and "E" not in d["features"]
+    assert d["features"] == ["A", "C"]
