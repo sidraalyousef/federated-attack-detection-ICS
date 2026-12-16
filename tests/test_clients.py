@@ -6,6 +6,7 @@ from src.data_loaders.clients import (
     CLIENT_STARTS,
     check_bounds,
     client_windows,
+    merged_stages_tag,
     points_from_clients,
     sensor_stage,
     split_clients,
@@ -120,21 +121,21 @@ def test_sensor_stage_reads_the_first_digit():
             sensor_stage(bad)
 
 
-def test_default_stage_split_merges_stages_5_and_6():
+def test_default_stage_split_merges_stages_3_and_6():
     clients = split_clients_by_stage(_stage_data())
-    assert [c["name"] for c in clients] == ["S1", "S2", "S3", "S4", "S5+6"]
-    assert [c["stages"] for c in clients] == [(1,), (2,), (3,), (4,), (5, 6)]
+    assert [c["name"] for c in clients] == ["S1", "S2", "S3+6", "S4", "S5"]
+    assert [c["stages"] for c in clients] == [(1,), (2,), (3, 6), (4,), (5,)]
     assert [c["features"] for c in clients] == [
-        ["FIT101", "P101"], ["AIT201", "MV201"], ["FIT301"], ["LIT401"],
-        ["AIT501", "PIT501", "FIT601", "P602"],
+        ["FIT101", "P101"], ["AIT201", "MV201"], ["FIT301", "FIT601", "P602"],
+        ["LIT401"], ["AIT501", "PIT501"],
     ]
 
 
 def test_stage_clients_hold_only_their_columns():
     clients = split_clients_by_stage(_stage_data())
     # the value stored in a column is its index in the full array
-    assert [c["train"][0].tolist() for c in clients] == [[0, 1], [2, 3], [4], [5], [6, 7, 8, 9]]
-    assert [c["attack"].shape[1] for c in clients] == [2, 2, 1, 1, 4]
+    assert [c["train"][0].tolist() for c in clients] == [[0, 1], [2, 3], [4, 8, 9], [5], [6, 7]]
+    assert [c["attack"].shape[1] for c in clients] == [2, 2, 3, 1, 2]
 
 
 def test_stage_clients_stack_back_to_the_centralized_data():
@@ -170,6 +171,16 @@ def test_one_client_per_stage_option():
     clients = split_clients_by_stage(_stage_data(), groups=((1,), (2,), (3,), (4,), (5,), (6,)))
     assert [c["name"] for c in clients] == ["S1", "S2", "S3", "S4", "S5", "S6"]
     assert [c["train"].shape[1] for c in clients] == [2, 2, 1, 1, 2, 2]
+
+
+def test_merged_stages_tag_names_the_grouping():
+    d = _stage_data()
+    old = ((1,), (2,), (3,), (4,), (5, 6))
+    single = ((1,), (2,), (3,), (4,), (5,), (6,))
+    assert merged_stages_tag(split_clients_by_stage(d)) == "-S3+6"
+    assert merged_stages_tag(split_clients_by_stage(d, groups=old)) == "-S5+6"
+    assert merged_stages_tag(split_clients_by_stage(d, groups=single)) == ""
+    assert merged_stages_tag([{"name": "C1"}, {"name": "C2"}]) == ""      # time split
 
 
 def test_stage_groups_are_validated():

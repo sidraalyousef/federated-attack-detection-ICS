@@ -1,6 +1,6 @@
 """Autoencoder for the by-stage split: local sensor layers + a shared core.
 
-In ``split_clients_by_stage`` every client (S1, S2, S3, S4, S5+6) has a
+In ``split_clients_by_stage`` every client (S1, S2, S3+6, S4, S5) has a
 different number of sensors, so a model's input and output layers have a
 different shape on every client and FedAvg cannot average them. This model
 splits into two parts:

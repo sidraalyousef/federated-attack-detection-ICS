@@ -56,8 +56,10 @@ CLIENT_STARTS: dict[int, tuple[str, ...]] = {
 }
 
 # Process stages (P1-P6) that make up each client in the by-stage split. Stage 6
-# is merged into stage 5: only FIT601 and P602 are left of it after preprocessing.
-STAGE_GROUPS: tuple[tuple[int, ...], ...] = ((1,), (2,), (3,), (4,), (5, 6))
+# is merged into stage 3: only FIT601 and P602 are left of it after preprocessing,
+# and P602 is the backwash pump of the stage 3 ultrafiltration unit, so both move
+# with the stage 3 backwash valves (MV301, MV303).
+STAGE_GROUPS: tuple[tuple[int, ...], ...] = ((1,), (2,), (3, 6), (4,), (5,))
 
 
 def attack_bounds(attack_timestamps, n_clients: int) -> list[tuple[int, int]]:
@@ -129,8 +131,8 @@ def split_clients_by_stage(d: Mapping, groups: Sequence[Sequence[int]] = STAGE_G
 
     A client is a plant stage: it only sees that stage's sensors and actuators
     (columns of the scaled arrays), over the whole recording. With the default
-    ``groups`` there are 5 clients, S1, S2, S3, S4 and S5+6 (stage 6 has only
-    two sensors left, so it is merged into stage 5). Pass
+    ``groups`` there are 5 clients, S1, S2, S3+6, S4 and S5 (stage 6 has only
+    two sensors left, so it is merged into stage 3, whose backwash it serves). Pass
     ``groups=((1,), (2,), (3,), (4,), (5,), (6,))`` for one client per stage.
 
     The returned dicts have the same keys as :func:`split_clients`, so
@@ -180,6 +182,15 @@ def split_clients_by_stage(d: Mapping, groups: Sequence[Sequence[int]] = STAGE_G
             "attack_rows": (0, len(d["attack"])),
         })
     return clients
+
+
+def merged_stages_tag(clients: Sequence[Mapping]) -> str:
+    """Run-name suffix with the merged stage clients: ``"-S3+6"``, or ``""`` if none.
+
+    Keeps runs with a different stage grouping but the same number of clients
+    apart. Time-split clients (C1, C2, ...) give ``""``.
+    """
+    return "".join(f"-{c['name']}" for c in clients if len(c.get("stages", ())) > 1)
 
 
 def client_windows(client: Mapping, window: int = WINDOW,

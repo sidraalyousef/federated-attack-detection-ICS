@@ -1,7 +1,7 @@
 {
   "run_id": "20261210-001115_flower-fedavg-diffc-psb-swa-stage-5_seed0_3255",
   "experiment": "conv_ae_diffc_flower_fedprox",
-  "name": "Flower FedAvg diffc_psb SWA stage-5",
+  "name": "Flower FedAvg diffc_psb SWA stage-5-S5+6",
   "seed": 0,
   "status": "completed",
   "started_at": "2026-12-10T00:11:15.327663",
@@ -18,7 +18,7 @@
     "flwr": "1.46.0"
   },
   "config": {
-    "name": "Flower FedAvg diffc_psb SWA stage-5",
+    "name": "Flower FedAvg diffc_psb SWA stage-5-S5+6",
     "model": "StageConvAE",
     "split": "stage",
     "n_clients": 5,

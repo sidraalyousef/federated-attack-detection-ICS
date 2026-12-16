@@ -1,7 +1,7 @@
 {
   "run_id": "20261210-153417_local-only-diffc-psb-swa-stage-5_seed0_6581",
   "experiment": "conv_ae_diffc_local",
-  "name": "Local-only diffc_psb SWA stage-5",
+  "name": "Local-only diffc_psb SWA stage-5-S5+6",
   "seed": 0,
   "status": "completed",
   "started_at": "2026-12-10T15:34:17.850535",
@@ -18,7 +18,7 @@
     "flwr": "1.43.0"
   },
   "config": {
-    "name": "Local-only diffc_psb SWA stage-5",
+    "name": "Local-only diffc_psb SWA stage-5-S5+6",
     "model": "ConvAE",
     "split": "stage",
     "n_clients": 5,

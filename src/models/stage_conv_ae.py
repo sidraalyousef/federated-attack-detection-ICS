@@ -1,6 +1,6 @@
 """ConvAE for the by-stage split: the sensor layers stay on the client.
 
-In ``split_clients_by_stage`` every client (S1, S2, S3, S4, S5+6) sees a
+In ``split_clients_by_stage`` every client (S1, S2, S3+6, S4, S5) sees a
 different number of channels, so only the layers whose shape does not depend
 on the number of channels can be averaged. In :class:`~src.models.ConvAE`
 exactly two layers touch the channels:

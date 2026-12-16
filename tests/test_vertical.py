@@ -22,17 +22,17 @@ ATTACK_2[9:12] = 1.0
 
 def _scores():
     """S1 sees only attack 1, S2 sees only attack 2 (on a 10x larger error scale),
-    S5+6 sees nothing but has one false alarm at second 7."""
-    s56 = np.zeros(14)
-    s56[7] = 1.0
-    scores = {"S1": ATTACK_1.copy(), "S2": ATTACK_2 * 10, "S5+6": s56}
-    thresholds = {"S1": 0.5, "S2": 5.0, "S5+6": 0.5}
+    S3+6 sees nothing but has one false alarm at second 7."""
+    s36 = np.zeros(14)
+    s36[7] = 1.0
+    scores = {"S1": ATTACK_1.copy(), "S2": ATTACK_2 * 10, "S3+6": s36}
+    thresholds = {"S1": 0.5, "S2": 5.0, "S3+6": 0.5}
     return scores, thresholds
 
 
 def test_stages_of_reads_client_names():
     assert stages_of("S1") == (1,)
-    assert stages_of("S5+6") == (5, 6)
+    assert stages_of("S3+6") == (3, 6)
     with pytest.raises(ValueError):
         stages_of("C1")
 
@@ -43,9 +43,9 @@ def test_each_stage_alone_misses_the_other_attack():
     assert res["S1"]["raw_recall"] == pytest.approx(0.5)
     assert res["S1"]["raw_precision"] == pytest.approx(1.0)
     assert res["S1"]["n_segments_detected"] == 1
-    assert res["S5+6"]["raw_recall"] == 0.0
-    assert res["S5+6"]["n_false_alarms"] == 1
-    assert list(client_table(res).index) == ["S1", "S2", "S5+6"]
+    assert res["S3+6"]["raw_recall"] == 0.0
+    assert res["S3+6"]["n_false_alarms"] == 1
+    assert list(client_table(res).index) == ["S1", "S2", "S3+6"]
 
 
 def test_own_attacks_drop_the_other_stages_attacks():
@@ -57,9 +57,9 @@ def test_own_attacks_drop_the_other_stages_attacks():
         assert res[name]["n_segments"] == 1
         assert res[name]["n_points"] == 11  # 14 seconds minus the other attack's 3
     # No attacks of its own: both attacks removed, judge it by false alarms only.
-    assert res["S5+6"]["n_own_attacks"] == 0
-    assert res["S5+6"]["n_attack_points"] == 0
-    assert res["S5+6"]["n_false_alarms"] == 1
+    assert res["S3+6"]["n_own_attacks"] == 0
+    assert res["S3+6"]["n_attack_points"] == 0
+    assert res["S3+6"]["n_false_alarms"] == 1
 
 
 def test_own_attacks_shared_and_unknown_targets():
@@ -103,8 +103,8 @@ def test_any_alarm_plant_result_and_stage_counts():
     assert res["raw_precision"] == pytest.approx(6 / 7)
     assert res["n_segments_detected"] == 2
     assert res["threshold"] == 0.0
-    assert res["stage_alarms"] == {"S1": 3, "S2": 3, "S5+6": 1}
-    assert res["stage_false_alarms"] == {"S1": 0, "S2": 0, "S5+6": 1}
+    assert res["stage_alarms"] == {"S1": 3, "S2": 3, "S3+6": 1}
+    assert res["stage_false_alarms"] == {"S1": 0, "S2": 0, "S3+6": 1}
 
 
 def test_ratio_mode_puts_stages_on_one_scale():

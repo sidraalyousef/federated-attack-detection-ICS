@@ -134,22 +134,22 @@ scores, labels, groups = points_from_clients(test_scores, clients)
 
 ## Client split by stage (`split_clients_by_stage`)
 
-The other way to define clients: each client is a **plant stage** and only sees that stage's sensors and actuators, over the whole recording. The stage of a sensor is the first digit of its number (FIT101 and P102 belong to stage 1, AIT402 to stage 4). Stage 6 has only two sensors left after preprocessing (FIT601, P602), so it is merged into stage 5:
+The other way to define clients: each client is a **plant stage** and only sees that stage's sensors and actuators, over the whole recording. The stage of a sensor is the first digit of its number (FIT101 and P102 belong to stage 1, AIT402 to stage 4). Stage 6 has only two sensors left after preprocessing (FIT601, P602), so it is merged into stage 3: P602 is the backwash pump of the stage 3 ultrafiltration unit, so both sensors move with the stage 3 backwash:
 
 | Client | Stages | Sensors |
 |---|---|---|
 | S1 | 1 | 5 |
 | S2 | 2 | 9 |
-| S3 | 3 | 9 |
+| S3+6 | 3 and 6 | 11 |
 | S4 | 4 | 6 |
-| S5+6 | 5 and 6 | 14 |
+| S5 | 5 | 12 |
 
 ```python
 from src.data_loaders.preprocessing import prepare_swat
 from src.data_loaders.clients import split_clients_by_stage, client_windows
 
 d = prepare_swat("data/raw/swat")
-clients = split_clients_by_stage(d)     # groups=((1,), (2,), (3,), (4,), (5, 6)) by default
+clients = split_clients_by_stage(d)     # groups=((1,), (2,), (3, 6), (4,), (5,)) by default
 for c in clients:
     w = client_windows(c)               # same windows as before; the last axis is the client's sensors
     n_features = c["train"].shape[1]    # differs per client: each needs its own input / output layer
