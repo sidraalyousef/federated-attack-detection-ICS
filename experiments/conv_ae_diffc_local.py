@@ -13,8 +13,8 @@ same as there except training:
   where the weights come from.
 
 ``--split stage``: the stage-split baseline for the stage runs of
-``experiments.conv_ae_diffc_flower_fedprox``. Clients are the plant stages S1, S2, S3,
-S4, S5+6 (``split_clients_by_stage``): each trains a ConvAE on only its own channels
+``experiments.conv_ae_diffc_flower_fedprox``. Clients are the plant stages S1, S2, S3+6,
+S4, S5 (``split_clients_by_stage``): each trains a ConvAE on only its own channels
 over the whole training period, nothing is shared (the same network as
 ``StageConvAE``, whose local/shared split doesn't matter when nothing is averaged).
 Every stage streams the whole attack file and the plant raises an alarm when any
@@ -61,6 +61,7 @@ from experiments.conv_ae_diffc_fedavg import load_data, stream_client
 from experiments.conv_ae_winners import SPLITS, metrics
 from src.data_loaders.clients import (
     attack_bounds,
+    merged_stages_tag,
     points_from_clients,
     split_clients,
     split_clients_by_stage,
@@ -85,7 +86,8 @@ def parse_args():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("--raw-dir", default="data/raw/swat")
     p.add_argument("--split", choices=["time", "stage"], default="time",
-                   help="time: clients C1-C5 by time; stage: clients S1-S5+6 by plant stage")
+                   help="time: clients C1-C5 by time; "
+                        "stage: clients S1, S2, S3+6, S4, S5 by plant stage")
     p.add_argument("--clients", type=int, default=5, choices=(3, 5),
                    help="time split only")
     p.add_argument("--epochs", type=int, default=20,
@@ -114,9 +116,11 @@ def parse_args():
 
 
 def run_name(n_clients: int, rule: str = "S2", split: str = "time",
-             centralized: bool = False, sidak: bool = False) -> str:
+             centralized: bool = False, sidak: bool = False, merged: str = "") -> str:
+    """``merged``: ``merged_stages_tag(clients)``, e.g. ``... SWA stage-5-S3+6 sidak``."""
     who = "Centralized client-val" if centralized else "Local-only"
-    return (f"{who} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}{split}-{n_clients}"
+    return (f"{who} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}"
+            f"{split}-{n_clients}{merged}"
             + (" sidak" if sidak else ""))
 
 
@@ -249,7 +253,8 @@ def main():
     else:
         clients = split_clients(d, n_clients=args.clients)
     args.q = 100 * 0.99 ** (1 / len(clients)) if args.sidak else 99.0
-    name = run_name(len(clients), args.diff_rule, args.split, args.centralized, args.sidak)
+    name = run_name(len(clients), args.diff_rule, args.split, args.centralized, args.sidak,
+                    merged_stages_tag(clients))
     config = {"name": name, "model": "ConvAE", "split": args.split, "n_clients": len(clients),
               "client_names": [c["name"] for c in clients],
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},

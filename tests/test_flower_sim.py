@@ -111,8 +111,9 @@ def test_flower_stage_split_runs_end_to_end(tmp_path, monkeypatch):
     flower.main()
     (run_dir,) = out.iterdir()
     res = json.loads((run_dir / "results.json").read_text())["results"]
-    assert set(res["per_stage"]) == {"S1", "S2", "S3", "S4", "S5+6"}
+    assert set(res["per_stage"]) == {"S1", "S2", "S3+6", "S4", "S5"}
     assert set(res["splits"]) == {"C1 (dev)", "C2-C5 (test)", "C1-C5 (whole file)"}
     assert res["splits"]["C1-C5 (whole file)"]["n_attacks"] == 2
     cfg = json.loads((run_dir / "config.json").read_text())["config"]
     assert cfg["model"] == "StageConvAE" and cfg["split"] == "stage"
+    assert cfg["name"] == "Flower FedProx mu0.1 diffc_psb SWA stage-5-S3+6"

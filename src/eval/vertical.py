@@ -21,7 +21,7 @@ Nothing here computes a new metric. Every number comes from
 
 Typical use::
 
-    clients = split_clients_by_stage(d)                    # S1 .. S4, S5+6
+    clients = split_clients_by_stage(d)                    # S1, S2, S3+6, S4, S5
     test = points_from_stages(test_window_scores, clients)             # {name: per-second}
     val  = points_from_stages(val_window_scores,  clients, part="val")
     thr  = {k: threshold_from_normal(v) for k, v in val.items()}
@@ -108,7 +108,7 @@ def _threshold(thresholds: float | Mapping, name) -> float:
 
 
 def stages_of(name: str) -> tuple[int, ...]:
-    """Stages of a client from its name: ``"S1"`` -> (1,), ``"S5+6"`` -> (5, 6)."""
+    """Stages of a client from its name: ``"S1"`` -> (1,), ``"S3+6"`` -> (3, 6)."""
     m = _STAGE_NAME.match(str(name))
     if m is None:
         raise ValueError(f"cannot read stages from client name {name!r}; pass client_stages")
@@ -166,7 +166,7 @@ def evaluate_own_attacks(
     as in the time split.
 
     ``client_stages`` maps client name -> stages; by default it is read from
-    the names (``"S5+6"`` -> (5, 6)). Each result also has ``n_own_attacks``.
+    the names (``"S3+6"`` -> (3, 6)). Each result also has ``n_own_attacks``.
     """
     scores = _aligned(stage_scores, labels)
     y = np.asarray(labels).astype(int).ravel()

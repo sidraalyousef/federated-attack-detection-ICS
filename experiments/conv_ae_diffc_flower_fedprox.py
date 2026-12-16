@@ -31,7 +31,7 @@ Client splits (``--split``):
 
 * ``time`` (default): ``split_clients``, 5 clients C1-C5, each a stretch of time
   with all channels. The whole ``ConvAE`` is shared.
-* ``stage``: ``split_clients_by_stage``, 5 clients S1, S2, S3, S4, S5+6, each a
+* ``stage``: ``split_clients_by_stage``, 5 clients S1, S2, S3+6, S4, S5, each a
   plant stage with only its own channels (difference channels go with their
   sensor's stage), over the whole recording. The model is ``StageConvAE``: the
   first and last convolution (the layers that touch the channels) stay on the
@@ -98,6 +98,7 @@ from experiments.conv_ae_diffc_fedavg import build_parser, check_args, load_data
 from experiments.conv_ae_winners import SPLITS, metrics
 from src.data_loaders.clients import (
     attack_bounds,
+    merged_stages_tag,
     points_from_clients,
     split_clients,
     split_clients_by_stage,
@@ -131,7 +132,8 @@ EXPERIMENT = "conv_ae_diffc_flower_fedprox"
 def parse_args():
     p = build_parser(__doc__.split("\n")[0])
     p.add_argument("--split", choices=["time", "stage"], default="time",
-                   help="time: clients C1-C5 by time; stage: clients S1-S5+6 by plant stage")
+                   help="time: clients C1-C5 by time; "
+                        "stage: clients S1, S2, S3+6, S4, S5 by plant stage")
     p.add_argument("--strategy", choices=["fedavg", "fedprox"], default="fedavg")
     p.add_argument("--mu", type=float, default=None,
                    help="FedProx proximal weight (default 0.01; only with --strategy fedprox)")
@@ -156,11 +158,14 @@ def parse_args():
 
 
 def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2",
-             split: str = "time") -> str:
-    """e.g. ``Flower FedProx mu0.01 diffc_psb SWA time-5`` or ``... SWA stage-5``."""
+             split: str = "time", merged: str = "") -> str:
+    """e.g. ``Flower FedProx mu0.01 diffc_psb SWA time-5`` or ``... SWA stage-5-S3+6``.
+
+    ``merged``: ``merged_stages_tag(clients)``, so other stage groupings get other names.
+    """
     strat = "FedAvg" if strategy == "fedavg" else f"FedProx mu{mu:g}"
     return (f"Flower {strat} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}"
-            f"{split}-{n_clients}")
+            f"{split}-{n_clients}{merged}")
 
 
 def model_class(split: str):
@@ -506,7 +511,8 @@ def main():
     else:
         clients = split_clients(d, n_clients=args.clients)
     names = [c["name"] for c in clients]
-    name = run_name(args.strategy, args.mu, len(clients), args.diff_rule, args.split)
+    name = run_name(args.strategy, args.mu, len(clients), args.diff_rule, args.split,
+                    merged_stages_tag(clients))
     config = {"name": name, "model": model_class(args.split).__name__, "split": args.split,
               "n_clients": len(clients), "client_names": names,
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
