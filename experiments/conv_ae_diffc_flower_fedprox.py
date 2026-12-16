@@ -62,6 +62,17 @@ Run from the repo root:
 ``--client-cpus`` (default 2) is the number of CPU cores each virtual client
 gets; Ray runs ``cores // client-cpus`` clients at the same time.
 
+``--personalize-epochs N`` (default 0 = off; works for both splits): before the
+detection phase each client trains the final (SWA) model for N more epochs on its
+own normal windows, all layers, no proximal term. Same step as in
+``experiments.conv_ae_diffc_flower``. The alarm rule is then fitted on the
+personalised model's validation errors. ``--from-run`` skips the training rounds and
+starts from a finished run's saved weights, to try other values of N quickly::
+
+    python -m experiments.conv_ae_diffc_flower_fedprox --split stage --strategy fedavg --seed 0 --personalize-epochs 3
+    python -m experiments.conv_ae_diffc_flower_fedprox --split stage --strategy fedavg --seed 0 --personalize-epochs 1 \
+        --from-run experiments/conv_ae_diffc_flower_fedprox/outputs/<run>
+
 Watch it live (second terminal):
 
     tensorboard --logdir experiments --reload_interval 5
@@ -71,11 +82,15 @@ Live curves (server side, per round): ``fed/train_loss/<client>``,
 detection phase: ``stream/<client>/alarm_rate`` per 6 h block and ``test/...``.
 Outputs: ``experiments/conv_ae_diffc_flower_fedprox/outputs/<run_id>/``; the clients'
 data files are in its ``client_data/`` folder (deleted at the end unless
-``--keep-client-data``).
+``--keep-client-data``). ``client_weights/<client>.pt`` is each client's SWA model
+before personalisation, its own local layers included (written by the client itself;
+the server only ever gets the shared layers, ``global_swa.pt``).
 """
 from __future__ import annotations
 
+import json
 import shutil
+from pathlib import Path
 
 import numpy as np
 import torch
@@ -143,7 +158,15 @@ def parse_args():
                    help="GPU share per virtual client (e.g. 0.2 = five clients share a GPU)")
     p.add_argument("--keep-client-data", action="store_true",
                    help="keep the per-client data files in the run folder")
+    p.add_argument("--personalize-epochs", type=int, default=0,
+                   help="after the rounds, each client trains the final model this many "
+                        "epochs on its own normal windows before detection (0 = off)")
+    p.add_argument("--from-run", type=Path, default=None,
+                   help="skip the training rounds: start from this finished run's folder "
+                        "(same settings; it needs client_weights/)")
     a = check_args(p, p.parse_args())
+    if a.personalize_epochs < 0:
+        p.error("--personalize-epochs must be 0 or more")
     if a.strategy == "fedavg" and a.mu not in (None, 0.0):
         p.error("--mu is for --strategy fedprox")
     if a.strategy == "fedprox":
@@ -158,14 +181,34 @@ def parse_args():
 
 
 def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2",
-             split: str = "time", merged: str = "") -> str:
+             split: str = "time", merged: str = "", personalize: int = 0) -> str:
     """e.g. ``Flower FedProx mu0.01 diffc_psb SWA time-5`` or ``... SWA stage-5-S3+6``.
 
     ``merged``: ``merged_stages_tag(clients)``, so other stage groupings get other names.
+    ``personalize`` > 0 adds e.g. `` pers3``.
     """
     strat = "FedAvg" if strategy == "fedavg" else f"FedProx mu{mu:g}"
     return (f"Flower {strat} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}"
-            f"{split}-{n_clients}{merged}")
+            f"{split}-{n_clients}{merged}" + (f" pers{personalize}" if personalize else ""))
+
+
+# Settings that decide the trained weights: --from-run needs the same ones.
+_TRAIN_KEYS = ("split", "client_names", "client_channels", "diff_rule", "diff_channels",
+               "rounds", "local_epochs", "swa_start", "strategy", "mu", "seed")
+
+
+def check_from_run(folder: Path, config: dict) -> None:
+    """Raise unless ``folder`` is a run with saved weights and the same training settings."""
+    files = [folder / "config.json", folder / "global_swa.pt",
+             *(folder / "client_weights" / f"{n}.pt" for n in config["client_names"])]
+    missing = [str(f) for f in files if not f.is_file()]
+    if missing:
+        raise FileNotFoundError(f"--from-run: missing {missing} (runs made before "
+                                "--personalize-epochs existed did not save client weights)")
+    old = json.loads(files[0].read_text())["config"]
+    diff = {k: (old.get(k), config[k]) for k in _TRAIN_KEYS if old.get(k) != config[k]}
+    if diff:
+        raise ValueError(f"--from-run: other training settings (that run, this run): {diff}")
 
 
 def model_class(split: str):
@@ -200,7 +243,9 @@ def _part(state: dict, keys) -> dict:
 
 def make_client_app(cfg: dict) -> ClientApp:
     """``cfg``: ``data_files`` (one path per partition id), ``threads``, ``device``,
-    ``split``, ``seed``.
+    ``split``, ``seed``, ``weight_files`` (one path per partition id: where a client
+    saves its final model before personalisation) and ``load_weights`` (True: read that
+    model from ``weight_files`` instead, the rounds were skipped).
 
     With the stage split a client's local layers (``local_keys``) never leave it:
     they are kept in ``context.state`` between rounds (``local``), with their
@@ -284,7 +329,19 @@ def make_client_app(cfg: dict) -> ClientApp:
         conf = msg.content["config"]
         n_features = data["train"].shape[1]
         model = model_from(msg.content["arrays"], n_features, pid, context, use_swa=True)
+        if cfg["load_weights"]:
+            model.load_state_dict(torch.load(cfg["weight_files"][pid], map_location="cpu"))
+        else:
+            torch.save(model.state_dict(), cfg["weight_files"][pid])
         val_loss = float(score_windows(model, data["val_w"][::10], device=cfg["device"]).mean())
+        pers_val_loss = val_loss
+        if int(conf["personalize-epochs"]) > 0:
+            # Own normal windows only. Before val_err: the alarm rule must be fitted on
+            # the personalised model's errors.
+            train_ae(model, data["train_w"], epochs=int(conf["personalize-epochs"]),
+                     seed=client_seed(int(conf["seed"]), 0), device=cfg["device"], verbose=False)
+            pers_val_loss = float(score_windows(model, data["val_w"][::10],
+                                                device=cfg["device"]).mean())
         val_err = np.full((len(data["val"]), n_features), np.nan)
         val_err[WINDOW - 1:] = sensor_errors(model, data["val_w"], device=cfg["device"])
         rows = []
@@ -293,6 +350,7 @@ def make_client_app(cfg: dict) -> ClientApp:
                             device=cfg["device"], verbose=False, on_update=rows.append)
         ratios = ratio_to_threshold(out["scores"][0], out["thresholds"][0])
         m = {"num-examples": len(data["val_w"]), "partition-id": pid, "val_loss": val_loss,
+             "pers_val_loss": pers_val_loss,
              "alarm_rate": [float(r["alarm_rate"]) for r in rows],
              "finetune_windows": [int(r.get("n_finetune", 0)) for r in rows]}
         content = RecordDict({"scores": ArrayRecord({"ratios": Array(ratios.astype(np.float64))}),
@@ -391,24 +449,28 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
                     k: swa["sum"][k] + state[k] for k in state}
                 swa["n"] += 1
 
-        strategy.start(grid=grid, initial_arrays=start, num_rounds=args.rounds,
-                       train_config=ConfigRecord({"local-epochs": args.local_epochs,
-                                                  "seed": args.seed,
-                                                  "swa-start": args.swa_start}),
-                       evaluate_fn=keep_for_swa)
-
-        final = {k: (v / swa["n"]).float() for k, v in swa["sum"].items()}
+        if args.from_run:
+            final = torch.load(args.from_run / "global_swa.pt", map_location="cpu")
+            run.logger.info(f"training rounds skipped: weights from {args.from_run}")
+        else:
+            strategy.start(grid=grid, initial_arrays=start, num_rounds=args.rounds,
+                           train_config=ConfigRecord({"local-epochs": args.local_epochs,
+                                                      "seed": args.seed,
+                                                      "swa-start": args.swa_start}),
+                           evaluate_fn=keep_for_swa)
+            final = {k: (v / swa["n"]).float() for k, v in swa["sum"].items()}
+            run.logger.info(f"SWA of rounds {args.swa_start}-{args.rounds} ({swa['n']} models); "
+                            "detection phase on every client ...")
         torch.save(final, run.dir / "global_swa.pt")
-        run.logger.info(f"SWA of rounds {args.swa_start}-{args.rounds} ({swa['n']} models); "
-                        "detection phase on every client ...")
 
         content = RecordDict({"arrays": ArrayRecord(final),
                               "config": ConfigRecord({"seed": args.seed,
+                                                      "personalize-epochs": args.personalize_epochs,
                                                       "finetune": int(not args.no_finetune)})})
         msgs = [Message(content=content, dst_node_id=node_id,
                         message_type=MessageType.QUERY, group_id="detect")
                 for node_id in grid.get_node_ids()]
-        ratios, swa_val = {}, {}
+        ratios, swa_val, pers_val = {}, {}, {}
         for reply in grid.send_and_receive(msgs):
             if reply.has_error():
                 raise RuntimeError(f"client failed in the detection phase: {reply.error}")
@@ -416,6 +478,7 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
             name = names[int(m["partition-id"])]
             ratios[name] = reply.content["scores"]["ratios"].numpy()
             swa_val[name] = (float(m["val_loss"]), int(m["num-examples"]))
+            pers_val[name] = float(m["pers_val_loss"])
             for block, (rate, nft) in enumerate(zip(m["alarm_rate"], m["finetune_windows"]), 1):
                 run.log_metrics(block, {f"stream/{name}/alarm_rate": rate,
                                         f"stream/{name}/finetune_windows": nft})
@@ -428,6 +491,13 @@ def make_server_app(args, run, names: list[str], n_features: int, out: dict) -> 
         out["ratios"] = [ratios[nm] for nm in names]
         out["results"] = {"swa_val_loss": mean,
                           "swa_client_val_loss": {k: v for k, (v, _) in swa_val.items()}}
+        if args.personalize_epochs > 0:
+            out["results"]["personalized_client_val_loss"] = pers_val
+            for k, v in pers_val.items():
+                run.log_metrics(args.rounds, {f"val_loss/global/{k}": swa_val[k][0],
+                                              f"val_loss/personalized/{k}": v})
+                run.logger.info(f"{k}: val loss global {swa_val[k][0]:.6f}  "
+                                f"personalized {v:.6f}")
 
     return app
 
@@ -512,7 +582,7 @@ def main():
         clients = split_clients(d, n_clients=args.clients)
     names = [c["name"] for c in clients]
     name = run_name(args.strategy, args.mu, len(clients), args.diff_rule, args.split,
-                    merged_stages_tag(clients))
+                    merged_stages_tag(clients), args.personalize_epochs)
     config = {"name": name, "model": model_class(args.split).__name__, "split": args.split,
               "n_clients": len(clients), "client_names": names,
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
@@ -524,7 +594,11 @@ def main():
               "strategy": "FedProx" if args.strategy == "fedprox" else "FedAvg",
               "mu": args.mu, "runner": "flower-simulation (Ray)",
               "client_cpus": args.client_cpus, "client_gpus": args.client_gpus,
+              "personalize_epochs": args.personalize_epochs,
+              "from_run": str(args.from_run) if args.from_run else None,
               "seed": args.seed, "device": args.device, "data": args.raw_dir}
+    if args.from_run:
+        check_from_run(args.from_run, config)
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
         run.logger.info(f"live view: tensorboard --logdir {run.dir / 'tb'} --reload_interval 5")
@@ -537,11 +611,20 @@ def main():
             np.savez(path, train=c["train"], val=c["val"], attack=c["attack"])
             files.append(str(path.resolve()))
 
+        weights_dir = run.dir / "client_weights"
+        if args.from_run:
+            weights_dir = args.from_run / "client_weights"
+        else:
+            weights_dir.mkdir()
+
         device = args.device or ("cuda" if args.client_gpus > 0 and torch.cuda.is_available()
                                  else "cpu")
         client_app = make_client_app({"data_files": files, "device": device,
                                       "threads": max(1, int(args.client_cpus)),
-                                      "split": args.split, "seed": args.seed})
+                                      "split": args.split, "seed": args.seed,
+                                      "weight_files": [str((weights_dir / f"{n}.pt").resolve())
+                                                       for n in names],
+                                      "load_weights": args.from_run is not None})
         out: dict = {}
         server_app = make_server_app(args, run, names, int(clients[0]["train"].shape[1]), out)
         run_simulation(server_app=server_app, client_app=client_app,
