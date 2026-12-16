@@ -63,9 +63,9 @@ def check_continuous(timestamps, segments) -> None:
     """Raise unless every segment is one row per second with no gaps or repeats."""
     ts = pd.to_datetime(np.asarray(timestamps))
     for s, e in segment_bounds(segments):
-        step = np.diff(ts[s:e].asi8)
-        if step.size and not (step == 1_000_000_000).all():
-            bad = int(np.flatnonzero(step != 1_000_000_000)[0]) + s
+        step = np.diff(ts[s:e].values).astype("timedelta64[s]").astype(np.int64)  # unit-independent (pandas 3)
+        if step.size and not (step == 1).all():
+            bad = int(np.flatnonzero(step != 1)[0]) + s
             raise ValueError(f"time gap or repeat inside a segment near row {bad} ({ts[bad]})")
 
 
