@@ -27,6 +27,8 @@ Run from the repo root:
     python -m experiments.conv_ae_diffc_hai_flower --seed 0 --personalize-epochs 3 \\
         --global-weights experiments/conv_ae_diffc_hai_flower/outputs/<run>/global_swa.pt
     python -m experiments.conv_ae_diffc_hai_flower --seed 0 --strategy fedprox --mu 0.01
+
+Add ``--scaler client`` to scale every client with its own training data.
 """
 from __future__ import annotations
 
@@ -39,6 +41,12 @@ import torch
 
 from experiments.conv_ae_diffc_flower import personalize
 from experiments.conv_ae_diffc_hai import DIFF_RULE, load_hai_d1, report_hai, stream_hai_client
+from src.data_loaders.client_scaler import (
+    add_scaler_arg,
+    apply_scaler,
+    check_weights_scaler,
+    scaler_tag,
+)
 from src.data_loaders.hai_clients import split_hai_clients
 from src.data_loaders.preprocessing import EVAL_STRIDE, TRAIN_STRIDE, WINDOW, make_windows
 from src.federated.fedavg import client_seed
@@ -71,6 +79,7 @@ def parse_args():
                    help="torch CPU threads for personalisation and streaming (0 = torch default)")
     p.add_argument("--device", default="cpu", help="device for the per-client streaming step")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    add_scaler_arg(p)
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     a = p.parse_args()
     if a.personalize_epochs < 0:
@@ -194,7 +203,10 @@ def main():
     print("Loading and preprocessing HAI ...", flush=True)
     d = load_hai_d1(args.raw_dir)
     clients = split_hai_clients(d)
-    name = run_name(args.strategy, args.mu, args.personalize_epochs)
+    clients = apply_scaler(clients, d, args.scaler)
+    name = run_name(args.strategy, args.mu, args.personalize_epochs) + scaler_tag(args.scaler)
+    if args.global_weights:
+        check_weights_scaler(args.global_weights, args.scaler)
     config = {"name": name, "dataset": "HAI 23.05", "model": "ConvAE", "split": "time",
               "n_clients": len(clients), "client_names": [c["name"] for c in clients],
               "client_rows": {c["name"]: {k: len(c[k]) for k in ("train", "val", "attack")}
@@ -208,7 +220,7 @@ def main():
               "runner": "flower-simulation (ray)",
               "personalize_epochs": args.personalize_epochs,
               "global_weights": str(args.global_weights) if args.global_weights else None,
-              "cpus_per_client": args.cpus_per_client, "seed": args.seed,
+              "cpus_per_client": args.cpus_per_client, "scaler": args.scaler, "seed": args.seed,
               "threads": torch.get_num_threads(),
               "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
               "device": args.device, "data": args.raw_dir}

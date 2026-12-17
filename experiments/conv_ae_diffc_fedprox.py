@@ -36,6 +36,7 @@ from experiments.conv_ae_diffc_fedavg import (
     load_data,
     train_federated,
 )
+from src.data_loaders.client_scaler import apply_scaler, scaler_tag
 from src.data_loaders.clients import split_clients
 from src.tracking import start_run
 
@@ -65,7 +66,8 @@ def main():
     print(f"diff rule {args.diff_rule}: {n_raw} sensors + {len(d['diff_scale'])} differences "
           f"= {d['train'].shape[1]} channels", flush=True)
     clients = split_clients(d, n_clients=args.clients)
-    name = run_name(args.clients, args.mu, args.diff_rule)
+    clients = apply_scaler(clients, d, args.scaler)
+    name = run_name(args.clients, args.mu, args.diff_rule) + scaler_tag(args.scaler)
     config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "diff_channels": [f for f in d["features"] if f.startswith(f"d{d['diff_lag']}_")],
@@ -73,7 +75,7 @@ def main():
               "local_epochs": args.local_epochs, "swa_start": args.swa_start,
               "swa": "server, over global weights", "finetune": not args.no_finetune,
               "alarm_rule": "psb, fitted per client", "strategy": "FedProx", "mu": args.mu,
-              "seed": args.seed, "device": args.device, "data": args.raw_dir}
+              "scaler": args.scaler, "seed": args.seed, "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
         run.logger.info(f"live view: tensorboard --logdir {run.dir / 'tb'} --reload_interval 5")

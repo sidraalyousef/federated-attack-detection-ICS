@@ -59,6 +59,7 @@ import torch
 
 from experiments.conv_ae_diffc_fedavg import load_data, stream_client
 from experiments.conv_ae_winners import SPLITS, metrics
+from src.data_loaders.client_scaler import add_scaler_arg, apply_scaler, scaler_tag
 from src.data_loaders.clients import (
     attack_bounds,
     merged_stages_tag,
@@ -104,12 +105,15 @@ def parse_args():
     p.add_argument("--threads", type=int, default=3, help="torch CPU threads (0 = torch default)")
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    add_scaler_arg(p)
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     a = p.parse_args()
     if a.epochs < 2:
         p.error("--epochs must be at least 2 (SWA needs a second half)")
     if a.centralized and a.split != "time":
         p.error("--centralized is for the time split")
+    if a.centralized and a.scaler == "client":
+        p.error("--scaler client is not for --centralized (one model on pooled data)")
     if a.sidak and a.split != "stage":
         p.error("--sidak is for the stage split")
     return a
@@ -252,9 +256,10 @@ def main():
         clients = split_clients_by_stage(d)
     else:
         clients = split_clients(d, n_clients=args.clients)
+    clients = apply_scaler(clients, d, args.scaler)
     args.q = 100 * 0.99 ** (1 / len(clients)) if args.sidak else 99.0
     name = run_name(len(clients), args.diff_rule, args.split, args.centralized, args.sidak,
-                    merged_stages_tag(clients))
+                    merged_stages_tag(clients)) + scaler_tag(args.scaler)
     config = {"name": name, "model": "ConvAE", "split": args.split, "n_clients": len(clients),
               "client_names": [c["name"] for c in clients],
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
@@ -265,7 +270,7 @@ def main():
               "alarm_rule": "psb, fitted per client on its own validation data",
               "threshold_percentile": args.q,
               "strategy": "centralized, streamed per client like FedAvg" if args.centralized
-              else "local-only", "seed": args.seed, "device": args.device,
+              else "local-only", "scaler": args.scaler, "seed": args.seed, "device": args.device,
               "threads": torch.get_num_threads(), "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:

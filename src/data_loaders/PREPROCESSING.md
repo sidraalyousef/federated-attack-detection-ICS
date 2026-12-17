@@ -161,6 +161,22 @@ Differences to the time split:
 - **Evaluate each client on its own.** Do not pool the clients with `points_from_clients`: every attack second would be counted once per client. A plant-wide alarm needs the clients' scores combined per second first.
 - Pass `groups=((1,), (2,), (3,), (4,), (5,), (6,))` for one client per stage. The dicts also carry `features` (sensor names) and `stages`.
 
+## Scaling per client (`--scaler client`)
+
+By default one scaler is fitted on the pooled training data of all clients. With `--scaler client`, the federated and local-only scripts (SWaT and HAI) refit it for each client on that client's own training data: min-max for the sensors and the largest absolute change for the difference channels. The code is in `client_scaler.py`:
+
+```python
+from src.data_loaders.client_scaler import apply_scaler
+
+clients = apply_scaler(split_clients(d), d, "client")   # also for split_clients_by_stage / split_hai_clients
+```
+
+- **Stage split:** nothing changes. Sensors are scaled one by one and each stage has their whole training period, so its own scaler is the global one.
+- **Time split and HAI:** the inputs change, and the same scaled value means different physical values on different clients.
+- **A sensor that never moves in a client's training data** gets range 1 in its own unit, as in `fit_minmax`.
+- **Still shared:** which sensors are dropped and which get a difference channel, because every client's model needs the same channels.
+- **Centralized runs** always use the global scaler. Run names get the suffix `client-scaler`.
+
 ## Checking the output
 
 `notebooks/02_swat_preprocessing.ipynb` runs the same function and plots a few sensors over the attack file. It saves nothing, so it's safe to run any time to see what the data looks like.

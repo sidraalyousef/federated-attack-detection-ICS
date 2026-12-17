@@ -31,6 +31,7 @@ Run from the repo root:
     python -m experiments.conv_ae_diffc_hai --centralized --seed 0
     python -m experiments.conv_ae_diffc_hai --continuous --seed 0 \\
         --central-weights experiments/conv_ae_diffc_hai/outputs/<run>/central_swa.pt
+    python -m experiments.conv_ae_diffc_hai --seed 0 --scaler client        # own scaler per client
 """
 from __future__ import annotations
 
@@ -44,6 +45,7 @@ import torch
 from experiments.conv_ae_diffc_local import train_local
 from experiments.conv_ae_winners import metrics
 from src.data_loaders.channel_profile import diff_rule_channels, frame
+from src.data_loaders.client_scaler import add_scaler_arg, apply_scaler, scaler_tag
 from src.data_loaders.clients import points_from_clients
 from src.data_loaders.differences import LAG
 from src.data_loaders.hai import (
@@ -79,12 +81,15 @@ def parse_args():
     p.add_argument("--threads", type=int, default=3, help="torch CPU threads (0 = torch default)")
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    add_scaler_arg(p)
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     a = p.parse_args()
     if a.epochs < 2:
         p.error("--epochs must be at least 2 (SWA needs a second half)")
     if a.centralized and a.continuous:
         p.error("pick one of --centralized / --continuous")
+    if a.scaler == "client" and (a.centralized or a.continuous):
+        p.error("--scaler client is for local-only (a centralized model uses pooled data)")
     if a.central_weights and not a.continuous:
         p.error("--central-weights is for --continuous")
     return a
@@ -206,7 +211,8 @@ def main():
     print("Loading and preprocessing HAI ...", flush=True)
     d = load_hai_d1(args.raw_dir)
     clients = split_hai_clients(d)
-    name = run_name(args.centralized, args.continuous)
+    clients = apply_scaler(clients, d, args.scaler)
+    name = run_name(args.centralized, args.continuous) + scaler_tag(args.scaler)
     config = {"name": name, "dataset": "HAI 23.05", "model": "ConvAE", "split": "time",
               "n_clients": len(clients), "client_names": [c["name"] for c in clients],
               "client_rows": {c["name"]: {k: len(c[k]) for k in ("train", "val", "attack")}
@@ -222,7 +228,7 @@ def main():
               else "centralized, streamed per client like FedAvg" if args.centralized
               else "local-only",
               "central_weights": str(args.central_weights) if args.central_weights else None,
-              "seed": args.seed, "device": args.device, "threads": torch.get_num_threads(),
+              "scaler": args.scaler, "seed": args.seed, "device": args.device, "threads": torch.get_num_threads(),
               "omp_num_threads": os.environ.get("OMP_NUM_THREADS"), "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:

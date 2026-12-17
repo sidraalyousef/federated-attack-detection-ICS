@@ -22,7 +22,8 @@ Same model and alarm rule as ``diffc`` in ``experiments.conv_ae_winners``, with:
 
 Simulation shortcuts: the min-max scaler and the difference scale are fitted on
 the joined training data (what clients would get by sharing only their min/max),
-and differences are computed before the split.
+and differences are computed before the split. ``--scaler client`` fits both on
+each client's own training data instead (``src.data_loaders.client_scaler``).
 
 The centralized ``diffc`` numbers stream one model through C1-C5 in order, so
 they are not a like-for-like comparison with per-client streaming.
@@ -51,6 +52,7 @@ import torch
 from flwr.server.strategy.aggregate import aggregate
 
 from experiments.conv_ae_winners import SPLITS, data_for, metrics
+from src.data_loaders.client_scaler import add_scaler_arg, apply_scaler, scaler_tag
 from src.data_loaders.clients import points_from_clients, split_clients
 from src.data_loaders.preprocessing import (
     EVAL_STRIDE,
@@ -93,6 +95,7 @@ def build_parser(description: str) -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--device", default=None, help="cpu / cuda (default: cuda if available)")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    add_scaler_arg(p)
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     return p
 
@@ -211,7 +214,8 @@ def main():
     print(f"diff rule {args.diff_rule}: {n_diff} sensors + {len(d['diff_scale'])} differences "
           f"= {d['train'].shape[1]} channels", flush=True)
     clients = split_clients(d, n_clients=args.clients)
-    name = run_name(args.clients, args.diff_rule)
+    clients = apply_scaler(clients, d, args.scaler)
+    name = run_name(args.clients, args.diff_rule) + scaler_tag(args.scaler)
     config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "diff_channels": [f for f in d["features"] if f.startswith(f"d{d['diff_lag']}_")],
@@ -219,7 +223,7 @@ def main():
               "local_epochs": args.local_epochs, "swa_start": args.swa_start,
               "swa": "server, over global weights", "finetune": not args.no_finetune,
               "alarm_rule": "psb, fitted per client", "strategy": "FedAvg",
-              "seed": args.seed, "device": args.device, "data": args.raw_dir}
+              "scaler": args.scaler, "seed": args.seed, "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
                    register=not args.no_register) as run:
         run.logger.info(f"live view: tensorboard --logdir {run.dir / 'tb'} --reload_interval 5")

@@ -111,6 +111,7 @@ from flwr.simulation import run_simulation
 
 from experiments.conv_ae_diffc_fedavg import build_parser, check_args, load_data
 from experiments.conv_ae_winners import SPLITS, metrics
+from src.data_loaders.client_scaler import apply_scaler, scaler_tag
 from src.data_loaders.clients import (
     attack_bounds,
     merged_stages_tag,
@@ -194,7 +195,7 @@ def run_name(strategy: str, mu: float, n_clients: int, rule: str = "S2",
 
 # Settings that decide the trained weights: --from-run needs the same ones.
 _TRAIN_KEYS = ("split", "client_names", "client_channels", "diff_rule", "diff_channels",
-               "rounds", "local_epochs", "swa_start", "strategy", "mu", "seed")
+               "rounds", "local_epochs", "swa_start", "strategy", "mu", "scaler", "seed")
 
 
 def check_from_run(folder: Path, config: dict) -> None:
@@ -206,6 +207,7 @@ def check_from_run(folder: Path, config: dict) -> None:
         raise FileNotFoundError(f"--from-run: missing {missing} (runs made before "
                                 "--personalize-epochs existed did not save client weights)")
     old = json.loads(files[0].read_text())["config"]
+    old.setdefault("scaler", "global")  # runs made before --scaler existed
     diff = {k: (old.get(k), config[k]) for k in _TRAIN_KEYS if old.get(k) != config[k]}
     if diff:
         raise ValueError(f"--from-run: other training settings (that run, this run): {diff}")
@@ -580,9 +582,10 @@ def main():
         clients = split_clients_by_stage(d)
     else:
         clients = split_clients(d, n_clients=args.clients)
+    clients = apply_scaler(clients, d, args.scaler)
     names = [c["name"] for c in clients]
     name = run_name(args.strategy, args.mu, len(clients), args.diff_rule, args.split,
-                    merged_stages_tag(clients), args.personalize_epochs)
+                    merged_stages_tag(clients), args.personalize_epochs) + scaler_tag(args.scaler)
     config = {"name": name, "model": model_class(args.split).__name__, "split": args.split,
               "n_clients": len(clients), "client_names": names,
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
@@ -596,7 +599,7 @@ def main():
               "client_cpus": args.client_cpus, "client_gpus": args.client_gpus,
               "personalize_epochs": args.personalize_epochs,
               "from_run": str(args.from_run) if args.from_run else None,
-              "seed": args.seed, "device": args.device, "data": args.raw_dir}
+              "scaler": args.scaler, "seed": args.seed, "device": args.device, "data": args.raw_dir}
     if args.from_run:
         check_from_run(args.from_run, config)
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,

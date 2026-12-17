@@ -49,6 +49,12 @@ import torch
 
 from experiments.conv_ae_diffc_fedavg import load_data, stream_client
 from experiments.conv_ae_diffc_local import report
+from src.data_loaders.client_scaler import (
+    add_scaler_arg,
+    apply_scaler,
+    check_weights_scaler,
+    scaler_tag,
+)
 from src.data_loaders.clients import split_clients
 from src.data_loaders.preprocessing import EVAL_STRIDE, TRAIN_STRIDE, WINDOW, make_windows
 from src.federated.fedavg import client_seed
@@ -80,6 +86,7 @@ def parse_args():
                    help="torch CPU threads for personalisation and streaming (0 = torch default)")
     p.add_argument("--device", default="cpu", help="device for the per-client streaming step")
     p.add_argument("--out", type=Path, default=None, help="base folder for run folders")
+    add_scaler_arg(p)
     p.add_argument("--no-register", action="store_true", help="no registry file (quick checks)")
     a = p.parse_args()
     if a.personalize_epochs < 0:
@@ -223,7 +230,11 @@ def main():
     print("Loading and preprocessing SWaT ...", flush=True)
     d = load_data(args.raw_dir, args.diff_rule)
     clients = split_clients(d, n_clients=args.clients)
-    name = run_name(args.clients, args.diff_rule, args.personalize_epochs)
+    clients = apply_scaler(clients, d, args.scaler)
+    name = (run_name(args.clients, args.diff_rule, args.personalize_epochs)
+            + scaler_tag(args.scaler))
+    if args.global_weights:
+        check_weights_scaler(args.global_weights, args.scaler)
     config = {"name": name, "model": "ConvAE", "split": "time", "n_clients": args.clients,
               "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
               "rounds": args.rounds, "local_epochs": args.local_epochs,
@@ -232,7 +243,7 @@ def main():
               "strategy": "FedAvg", "runner": "flower-simulation (ray)",
               "personalize_epochs": args.personalize_epochs,
               "global_weights": str(args.global_weights) if args.global_weights else None,
-              "cpus_per_client": args.cpus_per_client, "seed": args.seed,
+              "cpus_per_client": args.cpus_per_client, "scaler": args.scaler, "seed": args.seed,
               "threads": torch.get_num_threads(),
               "device": args.device, "data": args.raw_dir}
     with start_run(EXPERIMENT, name, config, args.seed, base_dir=args.out,
