@@ -47,3 +47,22 @@ Mean over seeds 0-2, floor c = 0.3. Average = mean of the two F1 scores. The pla
 **Five-seed check on SWaT C1** (seeds 0-4, max, no smoothing): D1 F1 0.593 and 8.2 attacks, `none` F1 0.543 and 6.4 attacks. The gap from step 1 holds.
 
 D1m with top 5 misses the SWaT limit by 0.005, far less than the seed-to-seed spread, so this is a close call. Tables: `runs_swat_step2.csv` (also has `none` seeds 3-4), `runs_hai_step2.csv`.
+
+## Step 3: window length (18 Dec 2026)
+
+D1m, max scoring, floor c = 0.3, mean over seeds 0-2. 32 s instead of the planned 30, because ConvAE needs a multiple of 4.
+
+| window | SWaT C1 F1 | FPR % | eTaPR F1 | attacks /12 | false ev/day | HAI test1 F1 | FPR % | AUROC | eTaPR F1 | attacks /14 | false ev/day | average F1 | eligible |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| **60 s** | 0.590 | 2.65 | 0.437 | 8.3 | 27.2 | 0.388 | 0.71 | 0.912 | 0.497 | 10.7 | 1.1 | 0.489 | **yes, stays picked** |
+| 32 s | 0.487 | 1.78 | 0.311 | 10.0 | 38.5 | 0.388 | 0.69 | 0.927 | 0.505 | 11.3 | 14.1 | 0.437 | no (SWaT F1) |
+
+**Outcome: no change.** The shorter window reaches more attacks (10.0 vs 8.3 on SWaT, 11.3 vs 10.7 on HAI) but covers less of each one on SWaT, and false events go up on both plants.
+
+Control: the saved 60 s SWaT weights were trained with another torch version. Retraining 60 s seed 0 with the version used for 32 s gives F1 0.599 (saved weights: 0.623), so the version does not explain the gap.
+
+Tables: `runs_swat_step3.csv` (with the control), `runs_hai_step3.csv`.
+
+## Selected setup for version 2
+
+Centralized ConvAE + SWA, 60 s window, differences from D1m, median floor c = 0.3, max over channels, no smoothing, the rest as in the frozen SWaT recipe. Tuning on SWaT C1 and HAI test1 ends here. Final check on SWaT C2-C5 and HAI test2: not run yet.
