@@ -182,7 +182,8 @@ def stream_client(global_state, client, args, run):
     """One client's alarm rule + online fine-tuning. Returns score / threshold per window."""
     name = client["name"]
     n_features = client["train"].shape[1]
-    model = ConvAE(n_features=n_features, window=WINDOW)
+    latent = global_state["encoder.4.weight"].shape[0]  # the size the weights were trained with
+    model = ConvAE(n_features=n_features, window=WINDOW, latent=latent)
     model.load_state_dict(global_state)
     val_err = np.full((len(client["val"]), n_features), np.nan)
     val_err[WINDOW - 1:] = sensor_errors(

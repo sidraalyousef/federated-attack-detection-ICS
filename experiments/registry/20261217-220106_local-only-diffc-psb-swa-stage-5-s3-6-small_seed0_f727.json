@@ -1,0 +1,253 @@
+{
+  "run_id": "20261217-220106_local-only-diffc-psb-swa-stage-5-s3-6-small_seed0_f727",
+  "experiment": "conv_ae_diffc_local",
+  "name": "Local-only diffc_psb SWA stage-5-S3+6 small",
+  "seed": 0,
+  "status": "completed",
+  "started_at": "2026-12-17T22:01:06.875670",
+  "runtime_seconds": 427.0,
+  "git": {
+    "commit": "4de07490287e7f855d6339181002576e3d67f80c",
+    "branch": "main",
+    "uncommitted_changes": true
+  },
+  "versions": {
+    "python": "3.14.3",
+    "numpy": "2.5.4",
+    "torch": "2.15.0",
+    "flwr": "1.43.0"
+  },
+  "config": {
+    "name": "Local-only diffc_psb SWA stage-5-S3+6 small",
+    "model": "ConvAE",
+    "split": "stage",
+    "n_clients": 5,
+    "client_names": [
+      "S1",
+      "S2",
+      "S3+6",
+      "S4",
+      "S5"
+    ],
+    "client_channels": {
+      "S1": 7,
+      "S2": 10,
+      "S3+6": 14,
+      "S4": 8,
+      "S5": 16
+    },
+    "client_latent": {
+      "S1": 2,
+      "S2": 3,
+      "S3+6": 4,
+      "S4": 2,
+      "S5": 5
+    },
+    "n_sensors": 55,
+    "diff_rule": "S2",
+    "epochs": 20,
+    "swa": "second half of the epochs, per client",
+    "finetune": true,
+    "alarm_rule": "psb, fitted per client on its own validation data",
+    "threshold_percentile": 99.0,
+    "strategy": "local-only",
+    "scaler": "global",
+    "seed": 0,
+    "device": null,
+    "threads": 3,
+    "data": "data/raw/swat"
+  },
+  "results": {
+    "pooled": {
+      "raw_precision": 0.2076271186440678,
+      "raw_recall": 0.8791490452390106,
+      "raw_f1": 0.3359204759689543,
+      "raw_accuracy": 0.5779553638909883,
+      "pa_precision": 0.22458840902263275,
+      "pa_recall": 0.9717690997967815,
+      "pa_f1": 0.36485427550178723,
+      "pa_accuracy": 0.5892010847819321,
+      "pak_auc_f1": 0.3436694403979265,
+      "pak_f1": {
+        "0": 0.36485427550178723,
+        "10": 0.35864900296694957,
+        "20": 0.3472796370533512,
+        "30": 0.3472796370533512,
+        "40": 0.344185042877826,
+        "50": 0.3427546328549533,
+        "60": 0.3378738597735443,
+        "70": 0.336095071887973,
+        "80": 0.336095071887973,
+        "90": 0.336095071887973,
+        "100": 0.3359204759689543
+      },
+      "auroc": 0.894551556429021,
+      "auprc": 0.8202577529879888,
+      "threshold": 0.0,
+      "n_points": 449860,
+      "n_attack_points": 54621,
+      "n_segments": 35,
+      "n_segments_detected": 32,
+      "n_false_alarms": 183260,
+      "fpr": 0.4636688181075248,
+      "etapr_precision": 0.05877299575891837,
+      "etapr_recall": 0.36800655341085803,
+      "etapr_f1": 0.10135840691029169,
+      "etapr_detected_attacks": 15,
+      "stage_alarms": {
+        "S1": 16204,
+        "S2": 35971,
+        "S3+6": 31705,
+        "S4": 185107,
+        "S5": 37704
+      },
+      "stage_false_alarms": {
+        "S1": 12051,
+        "S2": 34444,
+        "S3+6": 4538,
+        "S4": 143092,
+        "S5": 3005
+      }
+    },
+    "splits": {
+      "C1 (dev)": {
+        "precision": 0.05785481271862595,
+        "recall": 0.4804961645177085,
+        "raw_f1": 0.10327469173697228,
+        "pa_f1": 0.15634057353292188,
+        "pak_auc_f1": 0.10771088257029811,
+        "etapr_precision": 0.06937500968555009,
+        "etapr_recall": 0.29667381974248924,
+        "etapr_f1": 0.11245357156444859,
+        "auroc": 0.6114363884741033,
+        "auprc": 0.444540949174553,
+        "fpr": 0.5260547539364678,
+        "attacks": 9,
+        "n_attacks": 12,
+        "attacks_late": 12,
+        "median_delay_s": 0.0,
+        "false_events_per_day": 45.50611729851319
+      },
+      "C2-C5 (test)": {
+        "precision": 0.24987527301351486,
+        "recall": 0.9295170536561224,
+        "raw_f1": 0.3938694907553039,
+        "pa_f1": 0.41750105464344445,
+        "pak_auc_f1": 0.4022652607718382,
+        "etapr_precision": 0.05647624848573412,
+        "etapr_recall": 0.40522363184652865,
+        "etapr_f1": 0.09913587375412188,
+        "auroc": 0.9348431040794195,
+        "auprc": 0.8739806451996548,
+        "fpr": 0.44497277247257516,
+        "attacks": 23,
+        "n_attacks": 23,
+        "attacks_late": 23,
+        "median_delay_s": 0.0,
+        "false_events_per_day": 52.845079314971194
+      },
+      "C1-C5 (whole file)": {
+        "precision": 0.2076271186440678,
+        "recall": 0.8791490452390106,
+        "raw_f1": 0.3359204759689543,
+        "pa_f1": 0.36485427550178723,
+        "pak_auc_f1": 0.3436694403979265,
+        "etapr_precision": 0.05877299575891837,
+        "etapr_recall": 0.36800655341085803,
+        "etapr_f1": 0.10135840691029169,
+        "auroc": 0.894551556429021,
+        "auprc": 0.8202577529879888,
+        "fpr": 0.4636688181075248,
+        "attacks": 32,
+        "n_attacks": 35,
+        "attacks_late": 35,
+        "median_delay_s": 0.0,
+        "false_events_per_day": 51.15284675854357
+      }
+    },
+    "per_stage": {
+      "S1": {
+        "raw_precision": 0.2562947420390027,
+        "raw_recall": 0.07603302759012101,
+        "raw_f1": 0.11727497352629722,
+        "fpr": 0.03049041213038187,
+        "n_segments_detected": 11,
+        "n_false_alarms": 12051
+      },
+      "S2": {
+        "raw_precision": 0.04245086319535181,
+        "raw_recall": 0.02795628055143626,
+        "raw_f1": 0.03371158601200989,
+        "fpr": 0.08714727038576658,
+        "n_segments_detected": 9,
+        "n_false_alarms": 34444
+      },
+      "S3+6": {
+        "raw_precision": 0.8568680018924459,
+        "raw_recall": 0.49737280533128286,
+        "raw_f1": 0.6294048143085513,
+        "fpr": 0.011481660463668818,
+        "n_segments_detected": 18,
+        "n_false_alarms": 4538
+      },
+      "S4": {
+        "raw_precision": 0.2269768296174645,
+        "raw_recall": 0.7692096446421706,
+        "raw_f1": 0.350522258559701,
+        "fpr": 0.3620391712356321,
+        "n_segments_detected": 21,
+        "n_false_alarms": 143092
+      },
+      "S5": {
+        "raw_precision": 0.9203002333969871,
+        "raw_recall": 0.6352684864795591,
+        "raw_f1": 0.7516707284050906,
+        "fpr": 0.0076029946437472015,
+        "n_segments_detected": 11,
+        "n_false_alarms": 3005
+      }
+    },
+    "per_stage_C2-C5": {
+      "S1": {
+        "raw_precision": 0.24678593292973267,
+        "raw_recall": 0.07481337897471853,
+        "raw_f1": 0.1148192103805681,
+        "fpr": 0.03641188540762371,
+        "n_segments_detected": 8,
+        "n_false_alarms": 11073
+      },
+      "S2": {
+        "raw_precision": 0.036343895539872564,
+        "raw_recall": 0.02623004907823648,
+        "raw_f1": 0.030469620207682083,
+        "fpr": 0.11090613737405625,
+        "n_segments_detected": 3,
+        "n_false_alarms": 33727
+      },
+      "S3+6": {
+        "raw_precision": 0.884554414501344,
+        "raw_recall": 0.529302594135357,
+        "raw_f1": 0.6622974507173084,
+        "fpr": 0.011015968221397943,
+        "n_segments_detected": 11,
+        "n_false_alarms": 3350
+      },
+      "S4": {
+        "raw_precision": 0.29619763006958394,
+        "raw_recall": 0.8391553594259084,
+        "raw_f1": 0.4378476667993673,
+        "fpr": 0.3179635914029411,
+        "n_segments_detected": 17,
+        "n_false_alarms": 96694
+      },
+      "S5": {
+        "raw_precision": 0.9437584972670015,
+        "raw_recall": 0.701406359549635,
+        "raw_f1": 0.8047317679067841,
+        "fpr": 0.006665482861126457,
+        "n_segments_detected": 7,
+        "n_false_alarms": 2027
+      }
+    }
+  }
+}

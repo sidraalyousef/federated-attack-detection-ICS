@@ -27,6 +27,11 @@ independent stages together raise about 1% false alarms on normal data (Sidak
 correction), the same target as the single p99 threshold of the time split. The
 stages are not independent, so the real plant rate on validation is at most 1%.
 
+``--small-models`` (stage split): each stage's latent size is scaled to its number of
+channels, ``max(2, round(16 * channels / 55))``, so a stage model compresses its input
+about as much as the centralized model (~14x). With the default latent of 16 a stage
+model compresses only 2-4x and can almost copy its input.
+
 ``--centralized`` (time split): the centralized diffc_psb + SWA model (one model on
 all training windows, trained exactly as in ``experiments.conv_ae_winners``), streamed
 exactly like the FedAvg clients: each client starts again from the trained weights,
@@ -81,6 +86,7 @@ from src.models import ConvAE, score_windows, train_ae
 from src.tracking import scalars, start_run
 
 EXPERIMENT = "conv_ae_diffc_local"
+LATENT = 16  # ConvAE's default latent size
 
 
 def parse_args():
@@ -99,6 +105,8 @@ def parse_args():
                         "from a fresh start (comparable with FedAvg / local-only)")
     p.add_argument("--sidak", action="store_true",
                    help="stage split: per-stage threshold percentile 100*0.99**(1/n_stages)")
+    p.add_argument("--small-models", action="store_true",
+                   help="stage split: latent size scaled to each stage's number of channels")
     p.add_argument("--diff-rule", default="S2", choices=["S2", "D1", "D2"],
                    help="difference channels, as in conv_ae_diffc_fedavg")
     p.add_argument("--seed", type=int, default=0)
@@ -116,23 +124,32 @@ def parse_args():
         p.error("--scaler client is not for --centralized (one model on pooled data)")
     if a.sidak and a.split != "stage":
         p.error("--sidak is for the stage split")
+    if a.small_models and a.split != "stage":
+        p.error("--small-models is for the stage split")
     return a
 
 
 def run_name(n_clients: int, rule: str = "S2", split: str = "time",
-             centralized: bool = False, sidak: bool = False, merged: str = "") -> str:
+             centralized: bool = False, sidak: bool = False, merged: str = "",
+             small: bool = False) -> str:
     """``merged``: ``merged_stages_tag(clients)``, e.g. ``... SWA stage-5-S3+6 sidak``."""
     who = "Centralized client-val" if centralized else "Local-only"
     return (f"{who} diffc_psb SWA {'' if rule == 'S2' else rule + ' '}"
             f"{split}-{n_clients}{merged}"
-            + (" sidak" if sidak else ""))
+            + (" small" if small else "") + (" sidak" if sidak else ""))
+
+
+def stage_latent(n_channels: int, n_total: int) -> int:
+    """Latent size giving a stage about the centralized model's compression (at least 2)."""
+    return max(2, round(LATENT * n_channels / n_total))
 
 
 def train_local(client, args, run) -> ConvAE:
     """One client's own model: trained on its normal train windows only."""
     torch.manual_seed(args.seed)  # same starting weights for every client, as in FedAvg
     n_features = client["train"].shape[1]
-    model = ConvAE(n_features=n_features, window=WINDOW)
+    latent = getattr(args, "latents", {}).get(client["name"], LATENT)
+    model = ConvAE(n_features=n_features, window=WINDOW, latent=latent)
     train_w = make_windows(client["train"], WINDOW, TRAIN_STRIDE)
     val_w = make_windows(client["val"], WINDOW, EVAL_STRIDE)
     history = train_ae(model, train_w, epochs=args.epochs, weight_avg="swa",
@@ -258,12 +275,15 @@ def main():
         clients = split_clients(d, n_clients=args.clients)
     clients = apply_scaler(clients, d, args.scaler)
     args.q = 100 * 0.99 ** (1 / len(clients)) if args.sidak else 99.0
+    n_total = int(d["train"].shape[1])
+    args.latents = {c["name"]: stage_latent(c["train"].shape[1], n_total) if args.small_models
+                    else LATENT for c in clients}
     name = run_name(len(clients), args.diff_rule, args.split, args.centralized, args.sidak,
-                    merged_stages_tag(clients)) + scaler_tag(args.scaler)
+                    merged_stages_tag(clients), args.small_models) + scaler_tag(args.scaler)
     config = {"name": name, "model": "ConvAE", "split": args.split, "n_clients": len(clients),
               "client_names": [c["name"] for c in clients],
               "client_channels": {c["name"]: int(c["train"].shape[1]) for c in clients},
-              "n_sensors": int(d["train"].shape[1]), "diff_rule": args.diff_rule,
+              "client_latent": args.latents, "n_sensors": n_total, "diff_rule": args.diff_rule,
               "epochs": args.epochs,
               "swa": "second half of the epochs" + ("" if args.centralized else ", per client"),
               "finetune": not args.no_finetune,
