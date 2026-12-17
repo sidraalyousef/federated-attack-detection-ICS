@@ -15,8 +15,10 @@ The steps mirror ``prepare_swat`` (see ``PREPROCESSING.md``), with two differenc
    test file on its own is contiguous, so :func:`select_test` gives a
    SWaT-style dict where ``make_windows(d["attack"])`` is safe.
 2. **No warm-up, no hand-picked exclusions.** Nothing on HAI is chosen after
-   looking at labels. Dropped: channels that are constant in the training data
-   and in both test files (same rule as SWaT; values only, no labels).
+   looking at labels. Dropped: channels that are constant in the training data.
+   This is stricter than SWaT, which keeps a channel if it changes in the attack
+   file: on HAI, P2_Emerg and P2_OnOff never change in normal data and change only
+   during test2 attacks, so keeping them would let the test values pick inputs.
 
 Validation: the last ``VAL_FRAC`` (15%) of **each** training segment, so the
 alarm threshold sees all four recording periods. Min-max scaling is fitted on
@@ -63,9 +65,9 @@ def check_continuous(timestamps, segments) -> None:
     """Raise unless every segment is one row per second with no gaps or repeats."""
     ts = pd.to_datetime(np.asarray(timestamps))
     for s, e in segment_bounds(segments):
-        step = np.diff(ts[s:e].asi8)
-        if step.size and not (step == 1_000_000_000).all():
-            bad = int(np.flatnonzero(step != 1_000_000_000)[0]) + s
+        step = np.diff(ts[s:e].values).astype("timedelta64[s]").astype(np.int64)  # unit-independent (pandas 3)
+        if step.size and not (step == 1).all():
+            bad = int(np.flatnonzero(step != 1)[0]) + s
             raise ValueError(f"time gap or repeat inside a segment near row {bad} ({ts[bad]})")
 
 
@@ -126,7 +128,7 @@ def split_normal_segments(train: pd.DataFrame, warmup: int = WARMUP_S,
 # ----------------------------------------------------------------------------- main entry
 
 def prepare_hai(raw_dir, warmup: int = WARMUP_S, val_frac: float = VAL_FRAC) -> dict:
-    """Load, drop constant channels, split per segment, min-max scale on train.
+    """Load, drop channels constant in train, split per segment, min-max scale on train.
 
     Same keys as ``prepare_swat`` (``attack`` = test1 and test2 stacked), plus
     ``train_segments``, ``val_segments``, ``attack_segments`` (1 = test1,
@@ -137,8 +139,7 @@ def prepare_hai(raw_dir, warmup: int = WARMUP_S, val_frac: float = VAL_FRAC) -> 
     attack = pd.concat(list(tests.values()), ignore_index=True)
 
     sensors = [c for c in train_raw.columns if c not in NON_FEATURES]
-    frames = [pd.concat([train, val]), *tests.values()]
-    dropped_constant = [c for c in sensors if all(f[c].nunique() == 1 for f in frames)]
+    dropped_constant = [c for c in sensors if train[c].nunique() == 1]  # train only: no test peek
     features = [c for c in sensors if c not in dropped_constant]
 
     lo, rng = fit_minmax(train[features].to_numpy(np.float64))
