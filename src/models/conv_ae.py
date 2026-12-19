@@ -97,7 +97,7 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
              val_windows: np.ndarray | None = None, device=None, seed: int = 0,
              verbose: bool = True, weight_avg: str | None = None,
              swa_start: int | None = None, on_epoch=None,
-             prox_mu: float = 0.0) -> list[dict]:
+             prox_mu: float = 0.0, augment=None) -> list[dict]:
     """Train ``model`` to reconstruct ``train_windows`` (normal data only).
 
     Returns one dict per epoch: ``epoch``, ``train_loss`` and, if
@@ -122,6 +122,12 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
     With ``prox_mu=0`` training is exactly the default. Layers a model marks as
     local (``local_prefixes``, e.g. ``StageConvAE``'s sensor layers) never go
     to the server, so they are left out of the proximal term.
+
+    ``augment`` (optional, default off): a callable applied to each training batch
+    before the forward pass, e.g. ``src.models.augment.WindowAugment``. The model
+    reconstructs the augmented batch, so augmented windows count as normal.
+    ``train_loss`` is the loss on the augmented batches. With ``augment=None``
+    training is exactly the default. Online fine-tuning does not pass it.
 
     ``on_epoch`` (optional) is called with each epoch's row right after it is
     added to the history, e.g. ``run.epoch_logger()`` from ``src.tracking``.
@@ -165,6 +171,8 @@ def train_ae(model: nn.Module, train_windows: np.ndarray, epochs: int = 20,
         for start in range(0, n, batch_size):
             idx = np.sort(order[start:start + batch_size])  # sorted: faster gather
             x = _batch(train_windows, idx, device)
+            if augment is not None:
+                x = augment(x)
             opt.zero_grad()
             loss = loss_fn(model(x), x)
             if w_start is not None:
