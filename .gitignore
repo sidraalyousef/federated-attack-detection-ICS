@@ -1,4 +1,4 @@
-﻿# Datasets (SWaT / WADI / HAI require signed access agreements — never commit raw data)
+# Datasets (SWaT / WADI / HAI require signed access agreements — never commit raw data)
 data/raw/**
 data/processed/**
 !data/raw/**/
@@ -41,3 +41,6 @@ mlruns/
 .idea/
 .vscode/
 *.swp
+
+# Per-second score dumps (large, regenerable with --save-scores)
+experiments/**/scores_*.npz
